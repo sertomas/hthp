@@ -27,8 +27,8 @@ authors:
     affiliation: >-
       Technische Universitaet Berlin, Chair of Energy Engineering and Climate
       Protection
-version: 1.0.0
-date-released: "2026-06-09"
+version: 1.1.0
+date-released: "2026-12-21"
 license: MIT
 repository-code: "https://github.com/sertomas/hthp"
 keywords:

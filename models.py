@@ -10,14 +10,10 @@ Provides two public functions:
   for the natural gas heater used as a reference case.
 """
 
-import logging
-
-import numpy as np
-
 from CoolProp.CoolProp import PropsSI
 from tespy.components import Compressor, CycleCloser, Motor, PowerBus, PowerSource, Sink, Source, Valve
 from tespy.components import MovingBoundaryHeatExchanger as HeatExchanger
-from tespy.connections import Connection, PowerConnection, Ref
+from tespy.connections import Connection, PowerConnection
 from tespy.networks import Network
 
 from exerpy import ExergyAnalysis
@@ -40,8 +36,7 @@ p_source = 3  # bar (source water circulation pressure)
 T_evap_c2 = 60  # °C
 pinch = 5  # K
 
-# Default sink-steam conditions (used when no T_steam_override is passed).
-p_water = p_water_for_T_steam(T_STEAM_DEFAULT)  # bar
+# Default sink-steam temperature (used when no T_steam_override is passed).
 T_water_sat = T_STEAM_DEFAULT  # °C
 
 # Pressure drops are neglected on every heat-exchanger side (pr = 1.0),
@@ -52,157 +47,6 @@ _PR = {
     "SNK_HX": (1.0, 1.0),   # (C2 condensing, sink water side)
 }
 
-# Compressor high-side pressure limits (Ommen 2015, Table 3). Designs above
-# (limit x _OMMEN_P_TOL) are excluded by simulate_hthp. R600/R1270 are proxied
-# onto the Type-2 28 bar row; R717 uses the 50 bar HP envelope.
-_OMMEN_P_MAX_BAR = {
-    "R290":  28.0,
-    "R1270": 28.0,
-    "R600a": 28.0,
-    "R600":  28.0,
-    "R717":  50.0,
-}
-
-# 10 % buffer on the Ommen pressure limits to keep marginal cases in scope.
-_OMMEN_P_TOL = 1.10
-
-
-def _check_ommen_p_limit(fluid, p_high, cycle_label):
-    """
-    Return True iff the cycle's high-side pressure is within
-    (Ommen 2015 limit) × _OMMEN_P_TOL for the given fluid; otherwise log
-    and return False.
-    """
-    p_max_eff = _OMMEN_P_MAX_BAR[fluid] * _OMMEN_P_TOL
-    if p_high > p_max_eff:
-        print(f"  SKIP: {fluid} ({cycle_label}) high-side p={p_high:.1f} bar "
-              f"> {_OMMEN_P_MAX_BAR[fluid]:.0f} bar × {_OMMEN_P_TOL:.2f} "
-              f"= {p_max_eff:.1f} bar (Ommen 2015 limit + tol)")
-        return False
-    return True
-
-
-def get_source_delta_T(T_src_in):
-    """
-    Return the fixed source water temperature drop [K].
-
-    Parameters
-    ----------
-    T_src_in : float
-        Source water inlet temperature [°C] (unused, kept for API compat).
-
-    Returns
-    -------
-    float
-        Temperature drop [K].
-    """
-    return float(SOURCE_DELTA_T)
-
-
-def _patch_dissipative_hx(ean):
-    """
-    Monkey-patch dissipative HX components (Case 6) in an ExergyAnalysis.
-
-    When a heat exchanger has hot side > Tamb and cold side < Tamb (Case 6),
-    exerpy's ``aux_eqs`` returns None, crashing the exergoeconomic matrix.
-    This patch replaces ``aux_eqs`` on those components with a version that
-    uses the F-rule on the hot stream (thermal cost equality on the fuel side).
-    """
-    T0 = ean.Tamb
-
-    for comp in ean.components.values():
-        if comp.type != "heat_exchanger":
-            continue
-
-        inl0_T = comp.inl[0]["T"]
-        inl1_T = comp.inl[1]["T"]
-        outl0_T = comp.outl[0]["T"]
-        outl1_T = comp.outl[1]["T"]
-
-        # Case 6: hot always above T0, cold always below T0
-        is_case6 = (inl0_T > T0 and outl0_T > T0
-                     and inl1_T <= T0 and outl1_T <= T0)
-        if not is_case6:
-            continue
-
-        logging.info(f"Patching dissipative HX '{comp.name}' (Case 6)")
-
-        def _patched_aux_eqs(A, b, counter, T0, equations,
-                             chemical_exergy_enabled, _comp=comp):
-            # F-rule on hot stream (thermal)
-            inl0 = _comp.inl[0]
-            outl0 = _comp.outl[0]
-            if inl0["e_T"] != 0 and outl0["e_T"] != 0:
-                A[counter, inl0["CostVar_index"]["T"]] = 1 / inl0["E_T"]
-                A[counter, outl0["CostVar_index"]["T"]] = -1 / outl0["E_T"]
-            elif inl0["e_T"] == 0 and outl0["e_T"] != 0:
-                A[counter, inl0["CostVar_index"]["T"]] = 1
-            elif inl0["e_T"] != 0 and outl0["e_T"] == 0:
-                A[counter, outl0["CostVar_index"]["T"]] = 1
-            else:
-                A[counter, inl0["CostVar_index"]["T"]] = 1
-                A[counter, outl0["CostVar_index"]["T"]] = -1
-
-            equations[counter] = {
-                "kind": "aux_f_rule_hot",
-                "objects": [_comp.name, inl0["name"], outl0["name"]],
-                "property": "c_T",
-            }
-
-            # Mechanical equality (both streams)
-            for idx, (i, o) in enumerate([
-                (_comp.inl[0], _comp.outl[0]),
-                (_comp.inl[1], _comp.outl[1]),
-            ]):
-                row = counter + 1 + idx
-                if i["e_M"] != 0 and o["e_M"] != 0:
-                    A[row, i["CostVar_index"]["M"]] = 1 / i["E_M"]
-                    A[row, o["CostVar_index"]["M"]] = -1 / o["E_M"]
-                elif i["e_M"] == 0 and o["e_M"] != 0:
-                    A[row, i["CostVar_index"]["M"]] = 1
-                elif i["e_M"] != 0 and o["e_M"] == 0:
-                    A[row, o["CostVar_index"]["M"]] = 1
-                else:
-                    A[row, i["CostVar_index"]["M"]] = 1
-                    A[row, o["CostVar_index"]["M"]] = -1
-                equations[row] = {
-                    "kind": "aux_equality",
-                    "objects": [_comp.name, i["name"], o["name"]],
-                    "property": "c_M",
-                }
-
-            num_aux = 3
-            if chemical_exergy_enabled:
-                for idx, (i, o) in enumerate([
-                    (_comp.inl[0], _comp.outl[0]),
-                    (_comp.inl[1], _comp.outl[1]),
-                ]):
-                    row = counter + 3 + idx
-                    if i["e_CH"] != 0 and o["e_CH"] != 0:
-                        A[row, i["CostVar_index"]["CH"]] = 1 / i["E_CH"]
-                        A[row, o["CostVar_index"]["CH"]] = -1 / o["E_CH"]
-                    elif i["e_CH"] == 0 and o["e_CH"] != 0:
-                        A[row, i["CostVar_index"]["CH"]] = 1
-                    elif i["e_CH"] != 0 and o["e_CH"] == 0:
-                        A[row, o["CostVar_index"]["CH"]] = 1
-                    else:
-                        A[row, i["CostVar_index"]["CH"]] = 1
-                        A[row, o["CostVar_index"]["CH"]] = -1
-                    equations[row] = {
-                        "kind": "aux_equality",
-                        "objects": [_comp.name, i["name"], o["name"]],
-                        "property": "c_CH",
-                    }
-                num_aux = 5
-
-            for i in range(num_aux):
-                b[counter + i] = 0
-
-            return A, b, counter + num_aux, equations
-
-        comp.aux_eqs = _patched_aux_eqs
-
-
 def _extract_qt_sections(hx_dict):
     """
     Pre-compute Q-T section data from TESPy HX objects.
@@ -212,7 +56,10 @@ def _extract_qt_sections(hx_dict):
     """
     qt = {}
     for name, hx in hx_dict.items():
-        Q_sec, T_hot, T_cold, _, _ = hx.calc_sections()
+        # Section data of the solved heat exchanger (SI units)
+        Q_sec = hx.Q_sections.val_SI
+        T_hot = hx.T_hot_sections.val_SI
+        T_cold = hx.T_cold_sections.val_SI
         qt[name] = {
             "Q": (Q_sec / 1000).tolist(),       # W → kW
             "T_hot": (T_hot - 273.15).tolist(),  # K → °C
@@ -223,13 +70,12 @@ def _extract_qt_sections(hx_dict):
 
 def simulate_hthp(fluid_cycle1, fluid_cycle2, T_evap_c2_override=None,
                    T_source_in_override=None, source_mode="fixed_delta_T",
-                   m_source=None, T_steam_override=None,
-                   skip_ommen_check=False):
+                   m_source=None, T_steam_override=None):
     """
     Build and solve the cascaded HTHP network for a given fluid combination.
 
     The model consists of two vapour-compression cycles coupled through an
-    internal heat exchanger (IHX).  An exergy analysis is performed after
+    intermediate heat exchanger (IHX). An exergy analysis is performed after
     convergence, and component sizing data (volumetric flows, shaft powers,
     HX areas) is computed for the cost correlations in ``economics.py``.
 
@@ -255,9 +101,6 @@ def simulate_hthp(fluid_cycle1, fluid_cycle2, T_evap_c2_override=None,
     T_steam_override : float, optional
         Sink-steam saturation temperature [deg C]. Defaults to
         ``T_STEAM_DEFAULT`` (100 °C).
-    skip_ommen_check : bool, optional
-        If ``True``, skip the Ommen pressure feasibility gate so the screener
-        can keep out-of-envelope designs visible. Default ``False``.
 
     Returns
     -------
@@ -277,8 +120,7 @@ def simulate_hthp(fluid_cycle1, fluid_cycle2, T_evap_c2_override=None,
     T_src_in_val = T_source_in_override if T_source_in_override is not None else T_source_in
     T_steam_val = T_steam_override if T_steam_override is not None else T_water_sat
     p_water_val = p_water_for_T_steam(T_steam_val)
-    delta_T_src = get_source_delta_T(T_src_in_val)
-    T_src_out_val = T_src_in_val - delta_T_src
+    T_src_out_val = T_src_in_val - float(SOURCE_DELTA_T)
     T_cond_c1_est = T_evap_c2_val + pinch
     T_cond_c2_est = T_steam_val + pinch
     T_evap_c1_est = T_src_out_val - pinch
@@ -300,7 +142,9 @@ def simulate_hthp(fluid_cycle1, fluid_cycle2, T_evap_c2_override=None,
         p_cond_c1 = PropsSI("P", "T", T_cond_c1_est + 273.15, "Q", 1, fluid_cycle1) / 1e5
         p_cond_c2 = PropsSI("P", "T", T_cond_c2_est + 273.15, "Q", 1, fluid_cycle2) / 1e5
 
-        nw = Network(T_unit="C", p_unit="bar", h_unit="kJ / kg", m_unit="kg / s", iterinfo=False)
+        nw = Network(iterinfo=False)
+        nw.units.set_defaults(temperature="degC", pressure="bar",
+                              enthalpy="kJ/kg", mass_flow="kg/s")
 
         # Source water loop (no pump — existing site infrastructure)
         src_in = Source("source inlet")
@@ -419,16 +263,6 @@ def simulate_hthp(fluid_cycle1, fluid_cycle2, T_evap_c2_override=None,
                       f"({p_crit_c1:.1f} bar)")
                 return None
 
-        # Reject if either cycle exceeds the Ommen compressor envelope
-        # (bypassed when skip_ommen_check=True for the feasibility screener).
-        p_high_c1 = max(c22.p.val, c22c.p.val, c23.p.val)
-        p_high_c2 = max(c32.p.val, c32c.p.val, c33.p.val)
-        if not skip_ommen_check:
-            if not _check_ommen_p_limit(fluid_cycle1, p_high_c1, "cycle 1"):
-                return None
-            if not _check_ommen_p_limit(fluid_cycle2, p_high_c2, "cycle 2"):
-                return None
-
         Q_H = c41.m.val * (c42.h.val - c41.h.val)  # kW
 
         # COP from energy balance (independent of exergy definitions)
@@ -446,10 +280,10 @@ def simulate_hthp(fluid_cycle1, fluid_cycle2, T_evap_c2_override=None,
         # outputs subtract.)
         fuel = {"inputs": ["e1", "11"], "outputs": []}
         loss = {"inputs": ["12"], "outputs": []}
+        # exerpy treats a heat exchanger as dissipative when its product leaves
+        # the system as a loss (the source-side evaporator when the source
+        # water leaves it below Tamb).
         ean.analyse(E_F=fuel, E_P=product, E_L=loss)
-
-        # Patch dissipative HX before economics can run
-        _patch_dissipative_hx(ean)
 
         # Capture exerpy-format dict for JSON serialisation
         exerpy_data = to_exerpy(nw, Tamb=Tamb, pamb=pamb)
@@ -469,7 +303,7 @@ def simulate_hthp(fluid_cycle1, fluid_cycle2, T_evap_c2_override=None,
 
         # Volumetric efficiency, Dincer (2010): eta_vol = 1 - R*(rho_disch/rho_suc - 1),
         # clearance ratio R = 0.06 (Hoang et al. 2025). Enters the compressor
-        # PEC as the displaced volume V_dot / eta_vol.
+        # PEC as the swept volume flow rate V_dot / eta_vol.
         CLEARANCE_RATIO = 0.06
         eta_vol_comp1 = 1.0 - CLEARANCE_RATIO * ((rho_22 / rho_21) - 1.0)
         eta_vol_comp2 = 1.0 - CLEARANCE_RATIO * ((rho_32 / rho_31) - 1.0)
@@ -576,10 +410,9 @@ def simulate_gas_heater(eta_gas=0.90, T_steam_override=None):
     Q_H_W = M_STEAM * (h_out_w - h_in_w)  # W (same sink steam flow as the HTHP)
     ti_W = Q_H_W / eta_gas  # CC thermal input [W]
 
-    nw = Network(
-        T_unit="C", p_unit="bar", h_unit="kJ / kg", m_unit="kg / s",
-        iterinfo=False,
-    )
+    nw = Network(iterinfo=False)
+    nw.units.set_defaults(temperature="degC", pressure="bar",
+                          enthalpy="kJ/kg", mass_flow="kg/s")
 
     # Components
     air_src = Source("air inlet")

@@ -1,11 +1,10 @@
 """
-common.py — Helpers shared by the cascade-screening plotters.
+common.py — helpers shared by the screening and the plotting modules.
 
-Provides the 4-state classification (OK / V_ONLY / HARD / NOSOLVE) used by
-``case_steam.py`` and the feasibility heatmap. V̇-only Ommen-envelope
-violations are kept distinct from hard pressure / discharge-temperature
-failures so each design's dominant exceeded limit can be reported. Only the
-NOSOLVE state excludes a design; the envelope states are informational.
+Provides the 4-state classification (OK / V_ONLY / HARD / NOSOLVE) of the
+screening, the component palette of the breakdown plots, the journal figure
+style and the unit conversion of the exerpy stream data. Only the NOSOLVE
+state excludes a design; the envelope states are informational.
 """
 
 from __future__ import annotations
@@ -14,23 +13,12 @@ import os
 
 
 # ── 4-state classification ──────────────────────────────────────────────────
-# OK      — all Ommen flags pass (p_OK_*, T_OK_*, V_OK_* all True)
-# V_ONLY  — p_OK_* and T_OK_* all True; V_OK_c1 or V_OK_c2 False.
-#           Operable per Annex 58 supplier evidence: real machines exist
-#           above Ommen 2015's 5-280 m³/h Type-2 V_max (e.g. Mayekawa, Hybrid
-#           Energy, Heaten at 1-5 MWth). Cost extrapolation is the only
-#           risk, mitigated by Annex 58 €/kW band cross-checks (Stage 5).
-# HARD    — p_OK_c1, p_OK_c2, T_OK_c1 or T_OK_c2 False. Pressure rating or
-#           oil-degradation issue — genuinely problematic.
-# NOSOLVE — pre-classified thermodynamic infeasibility or TESPy non-convergence.
-STATUS_COLORS = {
-    "OK":      "#66bb6a",
-    "V_ONLY":  "#ffb74d",
-    "HARD":    "#e57373",
-    "NOSOLVE": "#cccccc",
-}
-
-STATUS_ORDER = ["OK", "V_ONLY", "HARD", "NOSOLVE"]
+# OK      — all Ommen (2015) envelope flags pass (p_OK_*, T_OK_*, V_OK_*).
+# V_ONLY  — pressure and discharge temperature within the envelope, volume
+#           flow rate of at least one compressor outside it (cost
+#           correlation extrapolated).
+# HARD    — pressure or discharge temperature outside the envelope.
+# NOSOLVE — thermodynamically infeasible (critical point) or no convergence.
 
 
 def _is_true(v) -> bool:
@@ -62,53 +50,6 @@ def classify_status(row) -> str:
     if not V_OK:
         return "V_ONLY"
     return "OK"
-
-
-def slice_grid(df, ls, value_col, *, status_col="status_4state",
-               accept_states=("OK", "V_ONLY"),
-               pair_order=None, T_src_order=None):
-    """
-    Pivot ``value_col`` into a (fluid-pair × T_src) grid for one lift share.
-
-    Cells whose ``status_4state`` is not in ``accept_states`` come back NaN
-    so the caller can mask them in heatmaps.
-    """
-    import numpy as np  # local import keeps this module light
-
-    sub = df[df["ls"] == ls]
-    sub = sub[sub[status_col].isin(accept_states)]
-
-    if pair_order is None:
-        pair_order = sorted(df["pair"].unique())
-    if T_src_order is None:
-        T_src_order = sorted(df["T_src"].unique())
-
-    grid = np.full((len(pair_order), len(T_src_order)), np.nan)
-    for i, pair in enumerate(pair_order):
-        for j, T_src in enumerate(T_src_order):
-            row = sub[(sub["pair"] == pair) & (sub["T_src"] == T_src)]
-            if not row.empty:
-                grid[i, j] = row.iloc[0][value_col]
-    return grid, pair_order, T_src_order
-
-
-def reason_short(reason: str) -> str:
-    """Compress a comma-separated failed-flag list into subscripted symbols
-    for cell annotations (e.g. 'p_c1, V_c2' → 'p₁, V₂')."""
-    return (str(reason)
-            .replace("p_c1", "p₁").replace("p_c2", "p₂")
-            .replace("T_c1", "T₁").replace("T_c2", "T₂")
-            .replace("V_c1", "V₁").replace("V_c2", "V₂"))
-
-
-def nosolve_short(cls: str) -> str:
-    """Compact label for the NOSOLVE annotation cell."""
-    return {
-        "T_crit_c1":   "T_crit\nc1",
-        "T_crit_c2":   "T_crit\nc2",
-        "Pcrit_c1":    "P_crit\nc1",
-        "convergence": "TESPy\nconv.",
-    }.get(str(cls), "no\nsolve")
 
 
 # ── Component palette ─────────────────────────────────────────────────────
@@ -154,8 +95,7 @@ GROUP_ORDER = ["COMP1+MOT1", "SRC_HX", "VAL1",
                "IHX",
                "COMP2+MOT2", "SNK_HX", "VAL2"]
 
-# Convenience views derived from GROUP_STYLE, kept so existing call sites
-# can pick the dict they want without rebuilding it on each plot.
+# Views derived from GROUP_STYLE.
 GROUP_COLORS  = {g: GROUP_STYLE[g]["color"]   for g in GROUP_ORDER}
 GROUP_LABELS  = {g: GROUP_STYLE[g]["label"]   for g in GROUP_ORDER}
 GROUP_MEMBERS = {g: GROUP_STYLE[g]["members"] for g in GROUP_ORDER}
@@ -197,8 +137,6 @@ GROUP_ORDER_SPLIT_MOT = ["COMP1", "MOT1", "SRC_HX", "VAL1",
                          "COMP2", "MOT2", "SNK_HX", "VAL2"]
 GROUP_COLORS_SPLIT_MOT  = {g: GROUP_STYLE_SPLIT_MOT[g]["color"]
                             for g in GROUP_ORDER_SPLIT_MOT}
-GROUP_LABELS_SPLIT_MOT  = {g: GROUP_STYLE_SPLIT_MOT[g]["label"]
-                            for g in GROUP_ORDER_SPLIT_MOT}
 GROUP_MEMBERS_SPLIT_MOT = {g: GROUP_STYLE_SPLIT_MOT[g]["members"]
                             for g in GROUP_ORDER_SPLIT_MOT}
 
@@ -212,7 +150,6 @@ GROUP_MEMBERS_SPLIT_MOT = {g: GROUP_STYLE_SPLIT_MOT[g]["members"]
 # ``savefig.dpi``: it raises the resolution of *raster* elements embedded
 # in the PDF (imshow heatmap fills, hatched bars, etc.) without touching
 # the vector text or axes.
-COL_SINGLE_IN = 3.54   # 90 mm  — single column
 COL_DOUBLE_IN = 7.48   # 190 mm — full-page / double column
 
 
@@ -250,11 +187,8 @@ def apply_publication_style():
         "savefig.bbox":      "tight",
         # Raster resolution embedded inside the PDF — vector text/lines
         # are unaffected; only imshow / hatch fills get this many pixels.
-        # Elsevier wants 500 dpi for combination line/halftone art; an
-        # annotated imshow heatmap is exactly that. 500 dpi at 7.48" wide
-        # = 3740 px, the full-width requirement on the nose. (600 dpi met
-        # the spec with margin but the larger Agg buffers fragmented the
-        # heap on this Windows numpy build, OOM-ing later small allocs.)
+        # Elsevier requires 500 dpi for combination line/halftone art such
+        # as annotated imshow heatmaps.
         "savefig.dpi":       500,
         "figure.dpi":        100,
     })
@@ -291,3 +225,24 @@ def save_titled_and_paper(fig, plots_dir, base_name, **savefig_kwargs):
     fig.savefig(os.path.join(plots_dir, f"{base_name}.pdf"),
                 **savefig_kwargs)
     plt.close(fig)
+
+
+# ── Stream states of the exerpy network dump ────────────────────────────────
+def stream_state_si(c):
+    """Return (m, T_K, p_Pa, h_J, s_J, V_m3s) of one connection of the exerpy dump.
+
+    The dump stores T, p, h and s in the units named by ``<key>_unit``
+    (degC, bar, kJ/kg, kJ/(kg K)); values without a unit are SI. ``v`` is the
+    volumetric flow rate in m3/s.
+    """
+    def _get(key, to_si):
+        v = c.get(key)
+        if v is None:
+            return None
+        return to_si.get(c.get(f"{key}_unit"), lambda x: x)(v)
+
+    T = _get("T", {"degree_Celsius": lambda x: x + 273.15})
+    p = _get("p", {"bar": lambda x: x * 1e5})
+    h = _get("h", {"kilojoule / kilogram": lambda x: x * 1e3})
+    s = _get("s", {"kilojoule / kelvin / kilogram": lambda x: x * 1e3})
+    return c.get("m"), T, p, h, s, c.get("v")

@@ -20,12 +20,9 @@ scale.
 Out-of-Ommen-envelope designs are flagged, not rejected. Four-state
 classification (in common.classify_status):
 
-    OK      — within Ommen 2015 Table 3 envelope (p, T, V̇).
-    V_ONLY  — V̇ outside Ommen but p, T compliant. Operable per IEA HPT
-              Annex 58 supplier evidence (e.g. Mayekawa, Hybrid Energy at
-              MWth scale routinely exceed Ommen V_max).
-    HARD    — pressure or discharge-temperature violation. Genuinely
-              problematic (compressor pressure rating, lubricant stability).
+    OK      — within the Ommen 2015 Table 3 envelope (p, T, V̇).
+    V_ONLY  — V̇ outside the envelope, p and T within it.
+    HARD    — pressure or discharge temperature outside the envelope.
     NOSOLVE — thermodynamic infeasibility (T_crit, P_crit) or TESPy
               non-convergence.
 
@@ -127,7 +124,6 @@ def screen_one_case(
         T_source_in_override=T_src,
         T_steam_override=T_steam,
         source_mode="fixed_mass_flow",
-        skip_ommen_check=True,
     )
     if sim is None:
         return _nosolve_row(common, "convergence", "TESPy did not converge")

@@ -35,6 +35,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+from common import stream_state_si
 from config import (
     BASE_E1_C, BASE_FULL_LOAD_HOURS,
     T_STEAM_CASE_DEFAULT, lift_share_to_T34,
@@ -70,7 +71,7 @@ def _set_paths_for_T_steam(T_steam):
 # Map connection label → fluid (used for header annotation in CSV)
 def _fluid_for_label(label, f1, f2):
     s = str(label)
-    if s.startswith("1") or s in ("11", "12", "13"):
+    if s.startswith("1"):
         return "water (source)"
     if s.startswith("2"):
         return f1
@@ -92,12 +93,7 @@ def _connections_dataframe(sim):
         if c.get("kind") != "material":
             # power connections, control etc. — skipped
             continue
-        T_K = c.get("T")
-        p_pa = c.get("p")
-        h_J = c.get("h")
-        s_J = c.get("s")
-        v_m3kg = c.get("v")
-        m = c.get("m")
+        m, T_K, p_pa, h_J, s_J, V_m3s = stream_state_si(c)
         rows.append({
             "label": str(label),
             "fluid": _fluid_for_label(label, f1, f2),
@@ -108,9 +104,9 @@ def _connections_dataframe(sim):
             "p [bar]": round(p_pa / 1e5, 4) if p_pa is not None else "",
             "h [kJ/kg]": round(h_J / 1e3, 3) if h_J is not None else "",
             "s [kJ/(kg·K)]": round(s_J / 1e3, 4) if s_J is not None else "",
-            "v [m³/kg]": round(v_m3kg, 6) if v_m3kg is not None else "",
-            "rho [kg/m³]": round(1.0 / v_m3kg, 3) if v_m3kg else "",
-            "V_dot [m³/h]": round(m * v_m3kg * 3600, 2) if (m and v_m3kg) else "",
+            "v [m³/kg]": round(V_m3s / m, 6) if (m and V_m3s) else "",
+            "rho [kg/m³]": round(m / V_m3s, 3) if (m and V_m3s) else "",
+            "V_dot [m³/h]": round(V_m3s * 3600, 2) if V_m3s else "",
             "e_T [J/kg]": round(c.get("e_T", 0.0), 2),
             "e_M [J/kg]": round(c.get("e_M", 0.0), 2),
             "e_PH [J/kg]": round(c.get("e_PH", 0.0), 2),
@@ -210,7 +206,7 @@ HX_NAMES = ["SRC_HX", "IHX", "SNK_HX"]
 # Two-line titles so each fits a ~2.5 in panel at full-page print width.
 HX_TITLES = {
     "SRC_HX": "Source HX\n(cycle-1 evaporator)",
-    "IHX":    "Internal HX\n(cycle-1 cond. / cycle-2 evap.)",
+    "IHX":    "Intermediate HX\n(cycle-1 cond. / cycle-2 evap.)",
     "SNK_HX": "Sink HX\n(cycle-2 condenser, steam)",
 }
 
@@ -232,7 +228,6 @@ def _get_diagram(fluid):
     if fluid not in _diagram_cache:
         d = FluidPropertyDiagram(fluid)
         d.set_unit_system(T="°C", p="bar", h="kJ/kg", s="kJ/kgK")
-        T_crit = d.convert_from_SI(d.T_crit, "T")
         d.set_isolines_subcritical(T_min=-40, T_max=200)
         d.calc_isolines()
         _diagram_cache[fluid] = d
@@ -401,7 +396,6 @@ def main(T_steam=None):
             T_source_in_override=T_src,
             T_steam_override=T_steam,
             source_mode="fixed_mass_flow",
-            skip_ommen_check=True,
         )
         if sim is None:
             print(f"{tag}  SIM FAILED (skipped)")

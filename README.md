@@ -1,83 +1,43 @@
 # Automated Exergoeconomic Analysis of Cascaded High-Temperature Heat Pumps
 
-Source code and result data for the journal article *"Automated exergoeconomic
+Source code and result data of the article *"Automated exergoeconomic
 screening of a cascade high-temperature heat pump for industrial steam
 generation"*.
 
-Thermodynamic simulation, exergy analysis and exergoeconomic comparison of
-cascaded two-stage high-temperature heat pumps (HTHP) for industrial steam
-generation, benchmarked against a natural-gas heater reference. The gas
-reference is priced fuel + EU ETS / BEHG carbon charge by default (set
-`BASE_CO2_PRICE = 0` in `config.py` to reproduce the Ommen 2015 fuel-only
-baseline).
+The pipeline simulates cascade high-temperature heat pumps (HTHP) for
+saturated-steam generation with [TESPy](https://github.com/oemof/tespy),
+performs the exergy and exergoeconomic analyses with
+[ExerPy](https://github.com/oemof/exerpy), and compares the specific product
+cost with a natural-gas heater reference that includes the CO2 costs.
 
 ## System description
 
 The HTHP consists of two vapour-compression cycles coupled through an
-internal heat exchanger (IHX):
+intermediate heat exchanger (IHX):
 
-- **Cycle 1 (lower)** absorbs heat from a source water stream and rejects it to cycle 2.
-- **Cycle 2 (upper)** lifts the temperature further and generates saturated
-  steam at the case-study sink temperature.
+- **Cycle 1 (lower)** absorbs heat from a source water stream and rejects it
+  to cycle 2.
+- **Cycle 2 (upper)** generates saturated steam.
 
-The total temperature lift is split between the two cycles using a **lift
-share** parameter.  A lift share of 0.50 means the lower cycle handles 50 %
-of the total lift and the upper cycle handles the remaining 50 %.  The
-intermediate temperature T34 (evaporation temperature of cycle 2) is
+The **lift share** LS is the fraction of the total temperature lift handled
+by the lower cycle. It sets the evaporation temperature of cycle 2:
 
 ```
-T34 = T_source_in + lift_share * (T_steam - T_source_in)
+T34 = T_source_in + LS * (T_steam - T_source_in)
 ```
-
-This relative definition keeps the split physically meaningful as the
-source water inlet and sink steam temperatures are varied.
-
-Fluid combinations:
 
 | Cycle 1 fluids | Cycle 2 fluids |
 |----------------|----------------|
 | R290, R1270, R717 | R600a, R600 |
 
-(R717 in cycle 2 and R744 are intentionally excluded from the screened set.)
+Boundary conditions:
 
-Key boundary conditions:
-
-- Source water: inlet 20-60 °C (sensitivity range), fixed mass flow
-  `SOURCE_MASS_FLOW = 15 kg/s` (T_out is then free). The pipeline uses
-  `source_mode="fixed_mass_flow"`; `simulate_hthp` also accepts a
-  fixed-ΔT mode (`source_mode="fixed_delta_T"`).
-- Steam sink: saturated, 100 / 110 / 120 °C (case-study sweep), ≈ 1.1 MWth
-  heating capacity
-- Pinch temperature difference: 5 K
-- Compressor isentropic efficiency: 0.80 (Ommen 2015, Table 1)
-- Motor electrical efficiency: 0.95 (Ommen 2015, Table 1)
-
-## Project structure
-
-```
-.
-├── main.py                            Pipeline orchestrator + single-design fast path
-├── config.py                          Central configuration (fluids, economics, sweeps, path helpers)
-├── models.py                          TESPy + exergy: simulate_hthp, simulate_gas_heater
-├── economics.py                       PEC correlations, CELF levelization, run_economics(_gas_heater)
-├── calculate_heatexchanger_area.py    Section-wise HX area sizing (per phase / per stream)
-│
-├── case_steam.py                      Screen: 150-case TESPy sweep (Ommen envelope, informational)
-├── enrich_screen.py                   Enrich: saturation T_evap/T_cond + sorted CSV views
-│
-├── case_steam_economics.py            Economics: exergoeconomic analysis (all feasible designs)
-├── export_design_details.py           Per-design: connections / components / Q-T / log(p)-h
-│
-├── plots.py                           All plotting: economics plots (economics_main),
-│                                        cross-T_steam comparison plots (compare_main),
-│                                        and standalone heatmaps via the CLI
-│                                        (python plots.py {cdz|cP_tsrc})
-├── common.py                          Shared 4-state classification + plotting helpers
-├── screen_cascade.py                  Ommen 2015 envelope data + envelope_flags (stage 1)
-│
-├── requirements.txt
-└── results/                           Output (see "Output structure" below)
-```
+- Source water: inlet 20–60 °C, mass flow 15 kg/s (outlet temperature free).
+- Sink: saturated steam at 100, 110 and 120 °C, steam mass flow 0.5 kg/s
+  (heating capacity ≈ 1.1 MW).
+- Pinch temperature difference 5 K, no pressure drops.
+- Compressor isentropic efficiency 0.80, motor efficiency 0.95
+  (Ommen et al. 2015, Table 1).
 
 ## Installation
 
@@ -86,333 +46,170 @@ dependencies:
 
 ```bash
 python -m venv .venv
-.venv\Scripts\activate        # Windows;  source .venv/bin/activate on Linux/macOS
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
-`requirements.txt` pins exact versions (notably `exerpy==0.0.7`,
-`tespy==0.9.12`) so the published results reproduce reliably.
+`requirements.txt` pins exact versions (notably `tespy==0.12.2`,
+`exerpy==0.2.2` and `CoolProp==8.1.0`) so that the published results are
+reproduced.
+
+## Reproducing the results
+
+```bash
+python main.py
+```
+
+runs the full pipeline for the three steam temperatures and writes all data
+and figures to `results/` (about 5 min on a laptop). The figures and tables
+of the article correspond to the following files:
+
+| Article | File |
+|---------|------|
+| Fig. 2: COP | `results/case_steam_110/plots/COP_heatmap.pdf` |
+| Fig. 3: exergetic efficiency | `results/case_steam_110/plots/epsilon_heatmap.pdf` |
+| Fig. 4: exergy destruction per component | `results/case_steam_110/plots/ED_components_breakdown_per_design.pdf` |
+| Fig. 5: TCI per kW | `results/case_steam_110/plots/TCI_per_kW_heatmap.pdf` |
+| Fig. 6: capital and O&M cost rates | `results/case_steam_110/plots/z_components_breakdown_per_design.pdf` |
+| Fig. 7: LCOH | `results/case_steam_110/plots/LCOH_heatmap.pdf` |
+| Fig. 8: specific product cost | `results/case_steam_110/plots/cP_heatmap.pdf` |
+| Fig. 9: C_D + Z per component | `results/case_steam_110/plots/CDZ_components_breakdown_per_design.pdf` |
+| Fig. 10: c_P over source and steam temperature | `results/case_steam_compare/cP_heatmap_Tsrc_Tsteam.pdf` |
+| Fig. 11: electricity and gas prices | `results/case_steam_110/plots/price_sensitivity_2d.pdf` |
+| Fig. 12: full-load hours and electricity price | `results/case_steam_compare/sensitivity_FLH_cel.pdf` |
+| Fig. 13: exergy balance | `results/case_steam_110/plots/exergy_balance_breakdown_per_design.pdf` |
+| Fig. 14: lift-share criteria | `results/case_steam_110/plots/LS_choice_agreement.pdf` |
+| Fig. 15: log(p)-h diagram | `results/case_steam_110/designs/R717_R600/LS50_Tsrc60/logph_diagram.pdf` |
+| Tables 6 and 7 | `exergoeco_components.csv`, `exergoeco_connections_material.csv` in `results/case_steam_110/designs/R717_R600/LS50_Tsrc60/` |
+| Table 8 (Q_H, COP, ε, Z, c_P) | `results/case_steam_<T>/data/economics_base.csv` (R717/R600, LS = 0.5, T_src = 60 °C) |
+| Gas heater reference | `results/case_steam_<T>/gas_heater/exergy_summary.csv` |
+
+## Usage
+
+```bash
+python main.py --t-steam 110                 # one steam temperature only
+python main.py --skip-screen                 # reuse the cached screening
+python main.py --skip-economics              # reuse the cached economics
+python main.py --skip-export                 # skip the per-design exports
+python main.py --only-plots                  # redraw the figures from cached data
+python main.py --design R717 R600 0.50 60    # one design: f1 f2 LS T_src (110 °C)
+python main.py --list-designs                # feasible designs at 110 °C, sorted by c_P
+```
+
+After a change of an economic parameter in `config.py`, `python main.py
+--skip-screen` updates all results.
+
+A single design can also be evaluated from Python:
+
+```python
+from config import BASE_E1_C, BASE_FULL_LOAD_HOURS, lift_share_to_T34
+from economics import run_economics
+from models import simulate_hthp
+
+sim = simulate_hthp(
+    "R717", "R600",
+    T_evap_c2_override=lift_share_to_T34(0.50, 60, T_steam=110),
+    T_source_in_override=60,
+    T_steam_override=110,
+    source_mode="fixed_mass_flow",
+)
+eco = run_economics(sim, BASE_FULL_LOAD_HOURS, BASE_E1_C / 10)   # price in ct/kWh
+print(f"COP = {sim['COP']:.2f}, c_P = {eco['c_P']:.1f} EUR/GJ")
+# COP = 3.06, c_P = 91.4 EUR/GJ
+```
+
+## Configuration
+
+All parameters are set in [config.py](config.py). Prices refer to the first
+half of 2026 and exclude VAT and recoverable taxes.
+
+| Parameter | Value | Description |
+|-----------|-------|-------------|
+| `FLUIDS_C1`, `FLUIDS_C2` | R290, R1270, R717 / R600a, R600 | Lower- and upper-cycle fluids |
+| `LIFT_SHARE_RANGE` | 0.30–0.70 | Lift shares of the screening (economics: 0.30–0.50) |
+| `T_SOURCE_IN_RANGE` | 20–60 °C | Source water inlet temperatures |
+| `T_STEAMS_TO_RUN` | 100, 110, 120 °C | Steam temperatures |
+| `M_STEAM` | 0.5 kg/s | Steam mass flow |
+| `BASE_FULL_LOAD_HOURS` | 7500 h/a | Annual full-load hours |
+| `BASE_E1_C` | 146 EUR/MWh | Electricity price, industry 20–70 GWh/a (BDEW 2026) |
+| `GAS_PRICE_HS` | 48.2 EUR/MWh | Natural-gas price per MWh of higher heating value, industry 28–278 GWh/a, incl. energy tax (BDEW 2026; EnergieStG) |
+| `BASE_GAS_C` | 53.5 EUR/MWh | Natural-gas price per MWh of lower heating value (`GAS_PRICE_HS * HS_TO_HI`), used by the model |
+| `BASE_CO2_PRICE` | 65 EUR/t | National CO2 price 2026 (BEHG, DEHSt); 0 excludes the CO2 costs |
+| `I_EFF`, `N_YEARS` | 10 %/a, 20 a | Effective discount rate and plant lifetime |
+| `R_N_OM` | 2.0 %/a | O&M and general cost escalation |
+| `R_N_EL`, `R_N_GAS` | 3.7 %/a, 3.0 %/a | Price escalation, average 2010–2025 (BDEW 2026) |
+| `R_N_CO2` | 11.8 %/a | CO2 price escalation (UBA projections 2026) |
+| `E1_C_RANGE` | 100–200 EUR/MWh | Electricity-price sweep |
+
+## Method
+
+- **`models.py`** — `simulate_hthp` builds and solves the TESPy network of
+  the cascade, runs the ExerPy exergy analysis and returns the performance,
+  the sizing data (volume flow rates, shaft powers, heat-exchanger areas) and
+  the state points. `simulate_gas_heater` models the gas heater (combustion
+  chamber and heat exchanger, chemical exergy after Ahrendts) and returns the
+  CO2 mass flow.
+- **`calculate_heatexchanger_area.py`** — section-wise heat-exchanger areas
+  with phase-dependent heat-transfer coefficients.
+- **`economics.py`** — purchased-equipment cost correlations of Ommen et al.
+  (2015), escalated from 2013 to 2026 (CEPCI to 2024, then 2 %/a); total
+  capital investment TCI = 4.16 · PEC; cost rates by the total revenue
+  requirement method with end-of-year levelization factors (CELF); cost
+  balances solved by ExerPy. The gas heater has no capital cost (existing
+  burner); its fuel costs include the CO2 costs.
+- **`case_steam.py`, `screen_cascade.py`, `enrich_screen.py`** — screening of
+  150 designs per steam temperature (6 fluid pairs × 5 source temperatures ×
+  5 lift shares). Only thermodynamically infeasible designs are excluded; the
+  compressor envelopes of Ommen et al. (2015) are recorded for information.
+- **`case_steam_economics.py`** — exergoeconomic analysis of all feasible
+  designs with LS = 0.30–0.50, sensitivities to the electricity price and the
+  full-load hours, and the gas heater reference.
+- **`export_design_details.py`** — per-design state points, component data,
+  exergoeconomic tables, Q-T and log(p)-h diagrams.
+- **`plots.py`**, **`common.py`** — figures and shared plotting helpers.
+- **`main.py`** — runs the six stages for each steam temperature: screening,
+  enrichment, economics, per-design export, figures, and the figures across
+  the steam temperatures.
+
+## Output structure
+
+Every figure is written twice: `<name>.pdf` (as in the article) and
+`<name>_titled.pdf` (with a descriptive title).
+
+```
+results/
+├── case_steam_<T>/                       T = 100, 110, 120 °C
+│   ├── case_steam_<T>.csv                screening (150 designs)
+│   ├── case_steam_<T>_enriched.csv       + saturation temperatures
+│   ├── case_steam_<T>_sorted.csv         sorted by status and COP
+│   ├── case_steam_<T>_per_pair.csv       sorted by fluid pair
+│   ├── data/
+│   │   ├── economics_base.csv            one row per feasible design
+│   │   ├── economics_tci_breakdown.csv   TCI per component
+│   │   ├── economics_sensitivity_e1.csv  c_P vs electricity price
+│   │   └── economics_sensitivity_FLH.csv c_P vs full-load hours
+│   ├── gas_heater/                       gas heater reference
+│   ├── designs/<F1>_<F2>/LS<pct>_Tsrc<T>/
+│   │   ├── connections.csv, components.csv
+│   │   ├── exergoeco_components.csv
+│   │   ├── exergoeco_connections_material.csv
+│   │   ├── exergoeco_connections_nonmat.csv
+│   │   └── qt_diagram.pdf, logph_diagram.pdf
+│   └── plots/                            heatmaps, breakdowns, sensitivities
+└── case_steam_compare/                   figures across the steam temperatures
+```
 
 ## Citation
 
-If you use this code or data, please cite the Zenodo archive and the
-accompanying article:
+If you use this code or data, please cite the article and the software
+archive:
 
 > S. Tomasinelli, F. Witte, F. Petrakopoulou. Automated exergoeconomic
 > screening of a cascade high-temperature heat pump for industrial steam
 > generation (under review).
 
-## Quick start
+> Software archive: https://doi.org/10.5281/zenodo.20613127
 
-### Full pipeline
+## License
 
-```powershell
-python main.py
-```
-
-Runs the full pipeline once per `T_steam` ∈ {100, 110, 120} °C, then writes
-the cross-T_steam comparison plots, regenerating everything under `results/`.
-Total runtime ≈ 24 min on a typical laptop.
-
-### Single steam temperature
-
-```powershell
-python main.py --t-steam 110     # only the 110 °C case (~8 min)
-```
-
-### Skipping cached stages
-
-```powershell
-python main.py --skip-screen        # reuse cached 150-case screen CSV
-python main.py --skip-economics     # reuse cached economics CSVs
-python main.py --skip-export        # skip per-design dumps (alias: --no-export)
-python main.py --only-plots         # regenerate plots only, from cached CSVs
-```
-
-### Single-design fast path (~5 s)
-
-```powershell
-python main.py --design R290 R600 0.40 40
-                      # f1   f2   LS  T_src(°C)   — defaults to T_steam = 110
-```
-
-Writes `connections.csv`, `components.csv`, `qt_diagram.pdf` and
-`logph_diagram.pdf` under
-`results/case_steam_110/designs/<F1>_<F2>/LS<pct>_Tsrc<T>/`, and prints
-COP, ε, c_P, Z_sum and TCI/kW.
-
-### List all OK designs
-
-```powershell
-python main.py --list-designs
-```
-
-Prints the table of all thermodynamically-feasible designs (110 °C case),
-sorted by c_P. Requires the economics cache.
-
-### Programmatic use
-
-```python
-from config import lift_share_to_T34
-from models import simulate_hthp
-from economics import run_economics
-
-T34 = lift_share_to_T34(0.50, 40, T_steam=110)
-sim = simulate_hthp(
-    "R290", "R600",
-    T_evap_c2_override=T34,
-    T_source_in_override=40,
-    T_steam_override=110,
-    source_mode="fixed_mass_flow",  # mirrors the pipeline
-)
-eco = run_economics(sim, full_load_hours=7500, e1_c_ct_kwh=15.9)
-print(f"COP = {sim['COP']:.3f}")
-print(f"c_P = {eco['c_P']:.2f} EUR/GJ")
-```
-
-## Configuration
-
-All tuneable parameters live in [config.py](config.py):
-
-| Parameter | Default | Description |
-|-----------|---------|-------------|
-| `FLUIDS_C1` | `["R290", "R1270", "R717"]` | Cycle-1 refrigerants |
-| `FLUIDS_C2` | `["R600a", "R600"]` | Cycle-2 refrigerants |
-| `LIFT_SHARE_RANGE` | `[0.30, 0.40, 0.50, 0.60, 0.70]` | Lower-cycle lift share fractions |
-| `LIFT_SHARE_DEFAULT` | `0.50` | Base-case lift share (50/50) |
-| `T_SOURCE_IN_RANGE` | `[20, 30, 40, 50, 60]` °C | Source water inlet sensitivity |
-| `T_SOURCE_IN_DEFAULT` | `20` °C | Base-case source water inlet |
-| `T_STEAMS_TO_RUN` | `[100, 110, 120]` °C | Per-case T_steam values for the full pipeline |
-| `T_STEAM_CASE_DEFAULT` | `110` °C | Single-design fast-path default |
-| `M_STEAM` | `0.5` kg/s | Sink steam mass flow (native scale, Q_H ≈ 1.1 MWth) |
-| `BASE_FULL_LOAD_HOURS` | `7500` h/a | Operating hours |
-| `BASE_E1_C` | `159` EUR/MWh | Industrial electricity (BDEW 2026, medium-industry) |
-| `BASE_GAS_C` | `47` EUR/MWh | Natural gas wholesale (BDEW THE Day-Ahead, end-April 2026) |
-| `BASE_CO2_PRICE` | `60` EUR/tCO2 | EU ETS / BEHG midpoint, valid from 2026-01-01 |
-| `I_EFF` | `0.10` 1/a | Effective discount rate (TRR / CELF) |
-| `N_YEARS` | `20` a | Plant lifetime |
-| `R_N_OM` | `0.02` 1/a | O&M nominal escalation (also drives CEPCI 2024 → 2026) |
-| `R_N_EL` | `0.02` 1/a | Electricity nominal escalation (BDEW pre-2022 trend) |
-| `R_N_GAS` | `0.03` 1/a | Natural-gas nominal escalation (BDEW pre-2022 trend) |
-| `R_N_CO2` | `0.05` 1/a | CO2 emission-price nominal escalation (ETS/BEHG midpoint) |
-| `E1_C_RANGE` | 100-200 step 10 EUR/MWh | Electricity-price sweep |
-| `PRICE_SENS_FRAC_RANGE` | −50 % … +50 % step 10 % | Joint e1/gas price sensitivity |
-
-Changing a parameter and re-running the appropriate stage (with
-`--skip-screen` / `--skip-economics` to reuse upstream caches) is all that
-is needed.
-
-## Module reference
-
-### `models.py`
-
-Two public functions:
-
-- **`simulate_hthp(fluid_cycle1, fluid_cycle2, T_evap_c2_override=None, T_source_in_override=None, source_mode="fixed_delta_T", m_source=None, T_steam_override=None, skip_ommen_check=False)`**
-  Builds a TESPy network, solves it (initial guess + pinch-based pass),
-  runs an `exerpy` exergy analysis, and returns a dict with COP, ε, E_F,
-  E_P, E_D, sizing data (V̇, W_shaft, HX areas), Q-T sections (for Q-T
-  diagrams) and cycle state points (for log(p)-h diagrams). Returns
-  `None` on infeasibility / non-convergence.
-
-- **`simulate_gas_heater(eta_gas=0.90, T_steam_override=None)`**
-  TESPy combustion-chamber + heat-exchanger model with Ahrendts chemical
-  exergy accounting. Returns COP (= `eta_gas`), exergetic efficiency,
-  exergy flows and the CO2 mass flow (used for the carbon charge).
-
-### `economics.py`
-
-PEC correlations and exergoeconomic analysis:
-
-- **`pec_compressor`, `pec_motor`, `pec_plate_hx`, `pec_pump`** — power-law /
-  polynomial scaling to reference-year EUR. Refrigerant-specific via an
-  internal cost-type mapping; cost-index adjustment applied in
-  `run_economics`.
-- **`_celf(r_n, i_eff, n)`** — constant-escalation levelization factor
-  (Bejan-Tsatsaronis-Moran textbook, end-of-year convention) used to
-  convert first-year fuel cost rates into constant-equivalent annual cost
-  rates over the plant lifetime.
-- **`run_economics(sim, full_load_hours, e1_c_ct_kwh)`** — converts PEC into
-  hourly cost rates `Z` via `EconomicAnalysis`, then solves the cost
-  balance via `ExergoeconomicAnalysis`. Electricity cost is levelized via
-  `_celf(R_N_EL)`. The OMC stream returned by `EconomicAnalysis` uses the
-  begin-of-year convention and is divided by `(1 + I_EFF)` to align it
-  with the end-of-year fuel basis. Returns `c_P` [EUR/GJ] and `Z_sum`
-  [EUR/h].
-- **`run_economics_gas_heater(sim, full_load_hours, gas_c_ct_kwh, co2_price_eur_per_t=0.0)`** —
-  cost balance for the gas reference. Gas and CO2 prices are levelized
-  independently via `_celf(R_N_GAS)` and `_celf(R_N_CO2)`. The pipeline
-  calls it with `co2_price_eur_per_t = BASE_CO2_PRICE`, so the headline
-  gas c_P includes the carbon charge; passing `0.0` (the function-level
-  default) reproduces Ommen's fuel-only baseline.
-
-PEC cost basis: bare correlation costs are at `COST_REF_YEAR = 2013`,
-escalated to 2024 via the CEPCI ratio in `_CI_RATIO`, then to
-`ANALYSIS_REF_YEAR = 2026` via `_CEPCI_TO_REF_YEAR = (1 + R_N_OM)^2`
-(general inflation at the same rate as OMC). All Z and PEC values stored
-in `economics_*.csv` are therefore in 2026 EUR, matching the year-1
-basis of `BASE_E1_C`, `BASE_GAS_C` and `BASE_CO2_PRICE`.
-
-### Stage 1 — `case_steam.py`
-
-Cascaded HTHP feasibility screen at native scale (`Q_H ≈ 1.1 MWth`, set by
-`M_STEAM`) for a given `T_steam`. Runs `simulate_hthp` for every (f1, f2, LS,
-T_src) combination and
-writes `case_steam_<T>.csv`. A design is only ever **excluded** on
-thermodynamic grounds (no convergence, or a cycle at/over its critical
-point → `NOSOLVE`). The Ommen 2015 Table 3 limits (hard p / T_disch / V̇, no
-tolerance) are recorded for information — which limit each design exceeds and
-by how much — but do **not** exclude it. ≈ 5 min per T_steam.
-
-### Stage 2 — `enrich_screen.py`
-
-Adds per-cycle saturation `T_evap` / `T_cond` columns and writes the sorted /
-per-pair CSV views (`case_steam_<T>_enriched.csv`, `_sorted.csv`,
-`_per_pair.csv`). Instant.
-
-### Stage 3 — `case_steam_economics.py`
-
-Exergoeconomic analysis on every thermodynamically-feasible design (all except
-`NOSOLVE`) at LS ∈ {0.30, 0.40, 0.50}, at the native simulation scale (no
-rescaling). Reports specific capital cost (EUR/kW) for direct Annex 58 (2023)
-comparison. Writes `data/economics_base.csv`,
-`data/economics_pec_breakdown.csv` and price/utilisation sensitivity CSVs
-into the per-T_steam `data/` folder, plus the gas-heater reference dump
-under `gas_heater/`. ≈ 3 min per T_steam.
-
-### Stage 4 — `export_design_details.py`
-
-Per-design dump of TESPy connection / component tables, Q-T diagrams,
-log(p)-h diagrams (via `fluprodia`), and exergoeconomic component /
-material / non-material CSVs. Runs **before** the economics plots so
-that the per-design `exergoeco_components.csv` files exist when
-`plots.economics_main` reads them for the cost-breakdown, Tsatsaronis,
-ranking and best-design plots — otherwise those plots silently fall back
-to a placeholder. ≈ 5 min per T_steam.
-
-### Stage 5 — `plots.economics_main`
-
-Per-design heatmaps (c_P, COP, ε, LCOH, PEC/kW, TCI/kW, plus the enriched
-pressure / temperature / pressure-ratio maps), component-level breakdowns
-(E_D, Z and C_D+Z per design), the exergy-balance breakdown, the
-best-design-per-T_src panel, the LS-choice agreement, the ±50 % 2-D price
-sensitivity (also tiled across FLH ∈ {5000, …, 7000} h/a) and the
-(τ, c_el) / (τ, c_gas) best-pair sensitivities. Every plot is written twice:
-once paper-ready (no title) and once with a descriptive title appended as
-`*_titled.pdf`. Instant.
-
-### Stage 6 — `plots.compare_main`
-
-Cross-T_steam comparison plots — best-c_P trends, c_P heatmap across all
-three temperatures, fleet-wide exergy-destruction breakdown, and an FLH
-× c_el sensitivity for the best design. Triggered automatically once
-`data/economics_base.csv` exists for every T_steam in `T_STEAMS_TO_RUN`.
-
-### Standalone plotters (run manually)
-
-All plotting lives in `plots.py`. The standalone heatmaps are reached via
-its CLI:
-
-- **`python plots.py cP_tsrc`** — per-pair c_P heatmap over (T_src,in,
-  T_steam), `cP_heatmap_Tsrc_Tsteam.pdf` (2 × 3 grid) into
-  `results/case_steam_compare/`.
-- **`python plots.py cdz [T ...]`** — fleet-level per-design heatmaps in
-  `plots/`, including the feasibility heatmap (`feasibility_ommen`), whose
-  cells are coloured by the dominant Ommen-limit exceedance and annotated
-  with the exceeded magnitude (only NOSOLVE thermodynamic failures exclude a
-  design).
-
-### Helpers
-
-- **`config.py`** — fluids, sensitivity ranges, economic constants,
-  per-T_steam path helpers (`case_results_dir`, `case_data_dir`,
-  `case_plots_dir`, `case_gas_heater_dir`, `t_steam_compare_dir`),
-  `lift_share_to_T34`. Touch-and-rerun is the intended workflow.
-- **`common.py`** — `classify_status` (4-state precedence:
-  `NOSOLVE` ≻ `HARD` ≻ `V_ONLY` ≻ `OK`), `slice_grid`, label shorteners,
-  `save_titled_and_paper` (writes every figure twice — paper-ready and
-  `*_titled.pdf`).
-- **`screen_cascade.py`** — Ommen 2015 envelope data + the shared
-  `envelope_flags` helper (hard Table-3 p / V̇ / T_disch limits, no
-  tolerance), plus `COMPRESSOR_SPEC`, `T_DISCH_MAX`, `_envelope_label`,
-  `_T_from_p_h`, `_pre_classify_failure`. Imported by stages 1 and 2;
-  not runnable standalone.
-- **`calculate_heatexchanger_area.py`** — section-wise heat exchanger
-  area sizing. Walks each HX along an enthalpy grid, classifies each
-  section by phase on both sides, and returns per-phase areas. Used by
-  `models.simulate_hthp` to populate `sizing["A_HX"]` for the PEC
-  calculation.
-
-## Output structure
-
-After a full run, `results/` contains the layout below. Plots are PDF
-and each one is written twice — `<name>.pdf` (paper-ready, no title) and
-`<name>_titled.pdf` (with a descriptive title). For brevity only the
-paper-ready filename is listed below; the `_titled.pdf` companion is
-always present.
-
-```
-results/
-├── case_steam_100/, case_steam_110/, case_steam_120/
-│   ├── case_steam_<T>.csv                   (Stage 1 — raw 150-case Ommen screen)
-│   ├── case_steam_<T>_enriched.csv          (Stage 2 — + saturation T_evap/T_cond)
-│   ├── case_steam_<T>_per_pair.csv          (Stage 2 — sorted f1, f2, ls, T_src)
-│   ├── case_steam_<T>_sorted.csv            (Stage 2 — sorted by status, COP)
-│   │
-│   ├── data/                                (Stage 3 — economics CSVs)
-│   │   ├── economics_base.csv               (one row per OK design)
-│   │   ├── economics_pec_breakdown.csv      (PEC by component)
-│   │   ├── economics_sensitivity_e1.csv     (c_P vs electricity price)
-│   │   └── economics_sensitivity_FLH.csv    (c_P vs full-load hours)
-│   │
-│   ├── gas_heater/                          (Stage 3 — reference case)
-│   │   ├── gas_heater.json
-│   │   ├── connections.csv, components.csv
-│   │   ├── exergy_summary.csv
-│   │   ├── exergoeco_components.csv
-│   │   ├── exergoeco_connections_material.csv
-│   │   └── exergoeco_connections_nonmat.csv
-│   │
-│   ├── designs/<F1>_<F2>/LS<pct>_Tsrc<T>/   (Stage 4 — per-design dumps)
-│   │   ├── connections.csv
-│   │   ├── components.csv
-│   │   ├── qt_diagram.pdf
-│   │   ├── logph_diagram.pdf
-│   │   ├── exergoeco_components.csv
-│   │   ├── exergoeco_connections_material.csv
-│   │   └── exergoeco_connections_nonmat.csv
-│   │
-│   └── plots/                               (Stage 5 + `plots.py cdz`)
-│       ├── cP_heatmap.pdf, LCOH_heatmap.pdf, COP_heatmap.pdf,
-│       │   epsilon_heatmap.pdf, T_lift_heatmap.pdf,
-│       │   T_min_lower_heatmap.pdf, T_max_upper_heatmap.pdf,
-│       │   p_max_COMP1_heatmap.pdf, p_max_COMP2_heatmap.pdf,
-│       │   pr_lower_heatmap.pdf, pr_upper_heatmap.pdf
-│       ├── feasibility_ommen.pdf            (why-does-it-fail, value-annotated)
-│       ├── PEC_per_kW_heatmap.pdf, TCI_per_kW_heatmap.pdf
-│       ├── best_designs_per_T_src.pdf, LS_choice_agreement.pdf
-│       ├── ED_components_breakdown_per_design.pdf,
-│       │   z_components_breakdown_per_design.pdf,
-│       │   CDZ_components_breakdown_per_design.pdf,
-│       │   exergy_balance_breakdown_per_design.pdf
-│       └── price_sensitivity_2d.pdf,
-│           price_sensitivity_2d_FLH{5000,…,7000}.pdf,
-│           sensitivity_FLH_e1_bestpairs.pdf,
-│           sensitivity_FLH_gas_bestpairs.pdf
-│
-└── case_steam_compare/                      (Stage 6 — cross-T_steam plots)
-    ├── exergy_destruction_base.pdf
-    ├── sensitivity_FLH_cel.pdf
-    └── cP_heatmap_Tsrc_Tsteam.pdf           (standalone: python plots.py cP_tsrc)
-```
-
-## Typical workflows
-
-| What changed | Command |
-|--------------|---------|
-| Nothing yet, first run | `python main.py` |
-| Fluid list, lift-share or T_source_in range | `python main.py` (full re-run) |
-| Economic parameter (e.g. `BASE_E1_C`) | `python main.py --skip-screen` |
-| Plot aesthetics only | `python main.py --only-plots` |
-| Single combination check | `python main.py --design R290 R600 0.40 40` |
-| Inspect ranked OK designs | `python main.py --list-designs` |
+MIT, see [LICENSE](LICENSE).

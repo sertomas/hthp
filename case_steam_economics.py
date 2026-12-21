@@ -14,20 +14,18 @@ Pipeline:
   4. Run economics at the *native* simulation scale (m_steam =
      ``config.M_STEAM`` kg/s, Q_H = M_STEAM · Δh_sat,water(T_steam)).
      The c_P [EUR/GJ] from this is the intensive metric used for ranking
-     designs. PEC values are reported at the same native scale (no virtual
+     designs. TCI values are reported at the same native scale (no virtual
      rescaling).
   5. Sensitivity sweeps on electricity price (E1_C_RANGE in config.py
      around BASE_E1_C) and full-load hours (FULL_LOAD_HOURS_RANGE defined
      locally below, around BASE_FULL_LOAD_HOURS).
-  6. Write CSVs (economics_base, economics_pec_breakdown,
-     economics_sensitivity_e1, economics_sensitivity_FLH) plus a
-     gas-heater reference dump under
-     results/case_steam_<int(T_steam)>/economics/.
+  6. Write CSVs (economics_base, economics_tci_breakdown,
+     economics_sensitivity_e1, economics_sensitivity_FLH) to
+     results/case_steam_<T>/data/ and the gas-heater reference to
+     results/case_steam_<T>/gas_heater/.
 
-The pipeline also passes ``co2_price_eur_per_t = BASE_CO2_PRICE`` to
-``run_economics_gas_heater``, so the gas-reference c_P shown in CSVs and
-plots includes the EU ETS / BEHG carbon charge by default (set
-``BASE_CO2_PRICE = 0`` in config.py to reproduce the Ommen 2015 baseline).
+The specific product cost of the gas heater includes the CO2 costs at
+``BASE_CO2_PRICE`` (set it to 0 in config.py to exclude them).
 
 Invoke through main.py or directly:
     python case_steam_economics.py
@@ -44,17 +42,14 @@ import warnings
 import pandas as pd
 from CoolProp.CoolProp import PropsSI
 
+from common import stream_state_si
 from config import (
-    BASE_CO2_PRICE, BASE_E1_C, BASE_FULL_LOAD_HOURS, BASE_GAS_C,
+    BASE_CO2_PRICE, BASE_E1_C, BASE_FULL_LOAD_HOURS, BASE_GAS_C, GAS_PRICE_HS,
     E1_C_RANGE, M_STEAM, T_STEAM_CASE_DEFAULT,
     lift_share_to_T34, m_steam_label, p_water_for_T_steam,
 )
-from economics import (
-    F_INSTALL, _CI_RATIO, _CEPCI_TO_REF_YEAR, COST_REF_YEAR,
-    pec_compressor, pec_motor, pec_plate_hx,
-    run_economics,
-)
-from models import simulate_hthp
+from economics import component_tci, run_economics, run_economics_gas_heater
+from models import simulate_gas_heater, simulate_hthp
 
 
 try:
@@ -90,9 +85,14 @@ def _eur_mwh_to_ct_kwh(p_eur_mwh: float) -> float:
     return p_eur_mwh / 10.0  # 1 EUR/MWh = 0.1 ct/kWh
 
 
+def _csv_true(v):
+    """Boolean flag of the screening CSV (True/False or "True"/"False")."""
+    return str(v).strip().lower() == "true"
+
+
 # ── Gas heater persistence ──────────────────────────────────────────────────
-# Per-stream and per-component dumps from the TESPy + exerpy gas-burner
-# simulation, written under economics/gas_heater/ as the economic reference.
+# Per-stream and per-component dumps of the TESPy + exerpy gas heater
+# simulation, written to results/case_steam_<T>/gas_heater/.
 
 def _gas_heater_connections_df(sim):
     """Build state-point CSV for the gas burner streams.
@@ -109,12 +109,7 @@ def _gas_heater_connections_df(sim):
     for label, c in sim["exerpy_data"]["connections"].items():
         if c.get("kind") != "material":
             continue
-        T_K = c.get("T")
-        p_Pa = c.get("p")
-        h_J  = c.get("h")
-        s_J  = c.get("s")
-        v    = c.get("v")
-        m    = c.get("m")
+        m, T_K, p_Pa, h_J, s_J, V_m3s = stream_state_si(c)
         rows.append({
             "label":         label,
             "stream":        label_to_role.get(label, ""),
@@ -125,7 +120,7 @@ def _gas_heater_connections_df(sim):
             "p [bar]":       round(p_Pa / 1e5, 4) if p_Pa is not None else "",
             "h [kJ/kg]":     round(h_J / 1e3, 3) if h_J is not None else "",
             "s [kJ/(kg·K)]": round(s_J / 1e3, 4) if s_J is not None else "",
-            "v [m³/kg]":     round(v, 6) if v is not None else "",
+            "v [m³/kg]":     round(V_m3s / m, 6) if (m and V_m3s) else "",
             "e_T [J/kg]":    round(c.get("e_T", 0.0), 2),
             "e_M [J/kg]":    round(c.get("e_M", 0.0), 2),
             "e_PH [J/kg]":   round(c.get("e_PH", 0.0), 2),
@@ -203,9 +198,8 @@ def _write_gas_heater_export(sim, eco, out_dir):
     pd.DataFrame(summary_rows, columns=["metric", "value", "unit"]).to_csv(
         os.path.join(out_dir, "exergy_summary.csv"), index=False)
 
-    # Per-component / per-connection exergoeconomic tables. Same three CSVs
-    # the HTHP per-design export writes (export_design_details.py:298), so a
-    # consumer can diff HTHP vs gas-burner side by side.
+    # Per-component / per-connection exergoeconomic tables, in the same
+    # format as the per-design HTHP export (export_design_details.py).
     df_comp = df_mat = df_non_mat = None
     if "exergoeco" in eco:
         exergoeco = eco["exergoeco"]
@@ -251,42 +245,6 @@ def _write_gas_heater_export(sim, eco, out_dir):
         }
     with open(os.path.join(out_dir, "gas_heater.json"), "w") as f:
         json.dump(payload, f, indent=2, default=_json_safe)
-
-
-# ── Native-scale PEC ────────────────────────────────────────────────────────
-
-def _pec_native(sim):
-    """Compute total PEC and per-component breakdown at the native simulation
-    scale (m_steam = ``config.M_STEAM`` kg/s, Q_H = Δh_vap × M_STEAM).
-
-    Returns a dict of component PEC values and total, all in reference-year
-    EUR (with the same CI factor as run_economics applies). Pumps are
-    excluded — brownfield-retrofit assumption: pre-existing source-loop
-    circulator and feedwater pump remain in place."""
-    sz = sim["sizing"]
-    f1 = sim["fluid_cycle1"]
-    f2 = sim["fluid_cycle2"]
-    p_high_c1 = max(p["p"] for p in sim["cycle_states"]["cycle1"]["points"])
-    p_high_c2 = max(p["p"] for p in sim["cycle_states"]["cycle2"]["points"])
-
-    PEC_ref = {
-        "COMP1":     (pec_compressor(sz["V_dot_comp1"], f1, p_high_c1,
-                                    eta_vol=sz.get("eta_vol_comp1", 1.0)), COST_REF_YEAR),
-        "COMP2":     (pec_compressor(sz["V_dot_comp2"], f2, p_high_c2,
-                                    eta_vol=sz.get("eta_vol_comp2", 1.0)), COST_REF_YEAR),
-        "SRC_HX":    (pec_plate_hx(sz["A_src_hx"], f1, p_high_c1), COST_REF_YEAR),
-        "IHX":       (pec_plate_hx(sz["A_ihx"], f1, p_high_c1), COST_REF_YEAR),
-        "SNK_HX":    (pec_plate_hx(sz["A_snk_hx"], f2, p_high_c2), COST_REF_YEAR),
-        "MOT1":      (pec_motor(sz["W_comp1"], f1, p_high_c1), COST_REF_YEAR),
-        "MOT2":      (pec_motor(sz["W_comp2"], f2, p_high_c2), COST_REF_YEAR),
-    }
-    # Apply CEPCI escalation to the analysis-reference year (e.g. 2024 → 2026
-    # at r_n_OM = 2 %/a) so PEC_total in this breakdown is in the same
-    # nominal-EUR basis as the Z values computed inside run_economics_hthp.
-    pec = {k_: F_INSTALL * cost * _CI_RATIO[ref] * _CEPCI_TO_REF_YEAR
-           for k_, (cost, ref) in PEC_ref.items()}
-    pec["TOTAL"] = sum(pec.values())
-    return pec
 
 
 def _dh_steam_kJ_per_kg(T_steam_degC):
@@ -352,7 +310,6 @@ def main(T_steam=None):
             T_source_in_override=T_src,
             T_steam_override=T_steam,
             source_mode="fixed_mass_flow",
-            skip_ommen_check=True,
         )
         if sim is None:
             print(f"{tag}  SIM FAILED (skipped)")
@@ -365,17 +322,15 @@ def main(T_steam=None):
             print(f"{tag}  ECONOMICS FAILED (skipped)")
             continue
 
-        # Native-scale PEC (the only scale we report — no virtual rescaling)
-        pec = _pec_native(sim)
-        pec_per_kW = pec["TOTAL"] / Q_H_native_kW
+        # Total capital investment at the native scale
+        tci = component_tci(sim)
+        tci_total = sum(tci.values())
+        tci_per_kW = tci_total / Q_H_native_kW
 
-        # V_envelope flag: "V_OUT" if V̇ is outside the Ommen Table-3 range
-        # for either cycle (informational — does not exclude the design),
-        # "OK" otherwise. CSV booleans round-trip as "True"/"False" strings.
-        def _is_true(v):
-            return str(v).strip().lower() == "true"
-        v_flag = "OK" if (_is_true(design["V_OK_c1"])
-                          and _is_true(design["V_OK_c2"])) else "V_OUT"
+        # "V_OUT" if the volume flow rate of either compressor is outside the
+        # Ommen Table 3 range (informational, does not exclude the design)
+        v_flag = "OK" if (_csv_true(design["V_OK_c1"])
+                          and _csv_true(design["V_OK_c2"])) else "V_OUT"
 
         common = {
             "f1": f1, "f2": f2, "pair": f"{f1}/{f2}",
@@ -392,8 +347,8 @@ def main(T_steam=None):
             "Q_H_kW": round(Q_H_native_kW, 1),
             "c_P [EUR/GJ]": round(eco["c_P"], 3),
             "Z_sum [EUR/h]": round(eco["Z_sum"], 3),
-            "PEC_total [kEUR]": round(pec["TOTAL"] / 1000.0, 1),
-            "PEC [EUR/kW]": round(pec_per_kW, 1),
+            "TCI [kEUR]": round(tci_total / 1000.0, 1),
+            "TCI [EUR/kW]": round(tci_per_kW, 1),
             "V_dot_c1 [m3/h]": round(design["V_dot_c1_target [m3/h]"], 1),
             "V_dot_c2 [m3/h]": round(design["V_dot_c2_target [m3/h]"], 1),
             "E_F [kW]": round(sim["E_F"] / 1000.0, 2),
@@ -403,14 +358,12 @@ def main(T_steam=None):
         })
 
         # Component breakdown (native scale)
-        for comp, val in pec.items():
-            if comp == "TOTAL":
-                continue
+        for comp, val in tci.items():
             breakdown_rows.append({
                 **common,
                 "component": comp,
-                "PEC [EUR]": round(val, 1),
-                "PEC [EUR/kW]": round(val / Q_H_native_kW, 2),
+                "TCI [EUR]": round(val, 1),
+                "TCI [EUR/kW]": round(val / Q_H_native_kW, 2),
             })
 
         # Electricity price sensitivity (at BASE_FULL_LOAD_HOURS)
@@ -441,11 +394,9 @@ def main(T_steam=None):
 
         if (i + 1) % 10 == 0 or (i + 1) == n:
             print(f"{tag}  c_P={eco['c_P']:.2f} EUR/GJ  "
-                  f"PEC/kW={pec_per_kW:.0f}  COP={common['COP']:.2f}")
+                  f"TCI/kW={tci_per_kW:.0f}  COP={common['COP']:.2f}")
 
-    # Gas heater reference at base price (proper exergy basis to match HTHP c_P)
-    from models import simulate_gas_heater
-    from economics import run_economics_gas_heater
+    # Gas heater reference at the base prices (exergy basis, as the HTHP c_P)
     gas_sim = simulate_gas_heater(eta_gas=0.90, T_steam_override=T_steam)
     gas_eco = run_economics_gas_heater(gas_sim, BASE_FULL_LOAD_HOURS,
                                         BASE_GAS_C / 10.0,  # EUR/MWh → ct/kWh
@@ -453,7 +404,7 @@ def main(T_steam=None):
     print()
     print(f"Gas heater reference (retrofit, no CAPEX): "
           f"c_P_gas = {gas_eco['c_P']:.2f} EUR/GJ_ex  "
-          f"(at {BASE_GAS_C:.0f} EUR/MWh gas, η_boiler=0.90, "
+          f"(gas {GAS_PRICE_HS:.1f} EUR/MWh HHV, η_boiler=0.90, "
           f"CO2 = {BASE_CO2_PRICE:.0f} EUR/t)")
 
     # Persist the full TESPy + exerpy state (state points, components,
@@ -472,8 +423,8 @@ def main(T_steam=None):
     bk_df = pd.DataFrame(breakdown_rows).sort_values(
         by=["pair", "ls", "T_src", "component"]
     )
-    bk_df.to_csv(os.path.join(DATA_DIR, "economics_pec_breakdown.csv"), index=False)
-    print(f"Wrote {os.path.join(DATA_DIR, 'economics_pec_breakdown.csv')}")
+    bk_df.to_csv(os.path.join(DATA_DIR, "economics_tci_breakdown.csv"), index=False)
+    print(f"Wrote {os.path.join(DATA_DIR, 'economics_tci_breakdown.csv')}")
 
     sens_df = pd.DataFrame(sens_rows).sort_values(
         by=["pair", "ls", "T_src", "e1_c [EUR/MWh]"]
@@ -496,21 +447,11 @@ def main(T_steam=None):
     print("Top 8 designs by c_P (EUR/GJ, lower = cheaper product exergy):")
     print("=" * 90)
     cols = ["pair", "ls", "T_src", "COP", "eta_Lorenz",
-            "c_P [EUR/GJ]", "PEC [EUR/kW]", "V_envelope"]
+            "c_P [EUR/GJ]", "TCI [EUR/kW]", "V_envelope"]
     print(base_df[cols].head(8).to_string(index=False))
-
-    print()
-    print("=" * 90)
-    print(f"Annex 58 EUR/kW band for 0.5-3 MWth, 110-150 degC: ~400-700 EUR/kW")
-    print(f"Our PEC range (Q_H = {Q_H_native_kW:.0f} kW native): "
-          f"{base_df['PEC [EUR/kW]'].min():.0f} to "
-          f"{base_df['PEC [EUR/kW]'].max():.0f} EUR/kW "
-          f"(median {base_df['PEC [EUR/kW]'].median():.0f})")
-    in_band = ((base_df["PEC [EUR/kW]"] >= 400)
-               & (base_df["PEC [EUR/kW]"] <= 700)).sum()
-    print(f"  Within band: {in_band}/{len(base_df)} "
-          f"({100*in_band/len(base_df):.0f} %)")
-    print("=" * 90)
+    print(f"\nTCI (Q_H = {Q_H_native_kW:.0f} kW): "
+          f"{base_df['TCI [EUR/kW]'].min():.0f} to "
+          f"{base_df['TCI [EUR/kW]'].max():.0f} EUR/kW")
 
 
 if __name__ == "__main__":

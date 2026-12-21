@@ -20,15 +20,14 @@ Two modes:
        python main.py --list-designs        # print all available OK designs
 
 Stages (each can be cached / skipped):
-    1. Screen        — case_steam.py            (TESPy 150-case sweep, ~5 min)
-    2. Enrich        — enrich_screen.py         (saturation T + sorted CSVs, instant)
-    3. Economics     — case_steam_economics.py  (~3 min)
-    4. Per-design    — export_design_details.py (~5 min)
-                       (must run before the economics plots — produces per-design
-                       exergoeco_components.csv that several economics plots
-                       depend on)
-    5. Eco plots     — plots.economics_main     (instant)
-    6. Cross-T       — plots.compare_main       (after all T_steam cases, instant)
+    1. Screen        — case_steam.py            (TESPy 150-case sweep)
+    2. Enrich        — enrich_screen.py         (saturation T + sorted CSVs)
+    3. Economics     — case_steam_economics.py  (exergoeconomic analysis)
+    4. Per-design    — export_design_details.py (per-design tables and diagrams,
+                       read by the breakdown plots of stage 5)
+    5. Plots         — plots.economics_main + plots.run_all
+    6. Cross-T       — plots.compare_main + plots.cP_tsrc_main
+                       (after all T_steam cases)
 """
 
 from __future__ import annotations
@@ -105,25 +104,25 @@ def stage_economics(T_steam: float = 110.0):
 def stage_export(T_steam: float = 110.0):
     """4. Per-design connections / components / Q-T / log(p)-h.
 
-    Runs before the economics plots so the per-design
-    exergoeco_components.csv files exist when stage_economics_plots reads
-    them. Without them the cost-breakdown, Tsatsaronis, and ranking plots
-    fall back to a placeholder.
+    Runs before the plots, which read the per-design
+    exergoeco_components.csv files for the component breakdowns.
     """
     from export_design_details import main as fn
     fn(T_steam=T_steam)
 
 
 def stage_economics_plots(T_steam: float = 110.0):
-    """5. c_P heatmap, PEC vs Annex 58, cost breakdown, sensitivities."""
-    from plots import economics_main as fn
-    fn(T_steam=T_steam)
+    """5. Economics figures, per-design heatmaps and feasibility map."""
+    from plots import economics_main, run_all
+    economics_main(T_steam=T_steam)
+    run_all([T_steam])
 
 
 def stage_compare():
-    """6. Cross-T_steam comparison plots (after all temperatures have run)."""
-    from plots import compare_main as fn
-    fn()
+    """6. Figures across the steam temperatures (after all have run)."""
+    from plots import compare_main, cP_tsrc_main
+    compare_main()
+    cP_tsrc_main()
 
 
 def _run_stage(label: str, fn, force_skip: bool = False, skip_reason: str = "",
@@ -148,7 +147,7 @@ def run_single_design(f1: str, f2: str, ls: float, T_src: float,
 
     Output: per-design folder with connections.csv, components.csv,
     qt_diagram.pdf, logph_diagram.pdf. If ``run_economics`` is True, also
-    runs the exergoeconomic balance and prints c_P / Z_sum / TCI.
+    runs the exergoeconomic analysis and prints c_P / Z_sum / TCI.
     """
     logging.disable(logging.CRITICAL)
     warnings.filterwarnings("ignore")
@@ -184,7 +183,6 @@ def run_single_design(f1: str, f2: str, ls: float, T_src: float,
         T_source_in_override=T_src,
         T_steam_override=T_steam,
         source_mode="fixed_mass_flow",
-        skip_ommen_check=True,
     )
     if sim is None:
         print("  ! TESPy did not converge or design is thermodynamically infeasible.")
@@ -211,7 +209,7 @@ def run_single_design(f1: str, f2: str, ls: float, T_src: float,
     }
 
     if run_economics:
-        from economics import run_economics as _run_eco
+        from economics import component_tci, run_economics as _run_eco
         eco = _run_eco(sim, BASE_FULL_LOAD_HOURS, BASE_E1_C / 10.0)
         if eco is not None:
             # Native-scale TCI/kW (Q_H = M_STEAM · Δh_vap)
@@ -219,18 +217,16 @@ def run_single_design(f1: str, f2: str, ls: float, T_src: float,
             dh = (PropsSI("H", "P", p_pa, "Q", 1, "water")
                   - PropsSI("H", "P", p_pa, "Q", 0, "water")) / 1e3
             Q_H_native_kW = dh * M_STEAM
-            from case_steam_economics import _pec_native
-            pec = _pec_native(sim)
             summary["c_P"] = eco["c_P"]
             summary["Z_sum"] = eco["Z_sum"]
             summary["Q_H_kW"] = Q_H_native_kW
-            summary["TCI [EUR/kW]"] = pec["TOTAL"] / Q_H_native_kW
+            summary["TCI [EUR/kW]"] = sum(component_tci(sim).values()) / Q_H_native_kW
 
     if verbose:
         print(f"  TESPy converged ({sim_dt:.1f}s)  COP={sim['COP']:.3f}  "
               f"ε={sim['epsilon']:.3f}  T_src_out={sim['T_source_out']:.1f} °C")
         print(f"  Files written: {out_dir}/")
-        print(f"    connections.csv  components.csv  qt_diagram.pdf  logph_diagram.pdf")
+        print("    connections.csv  components.csv  qt_diagram.pdf  logph_diagram.pdf")
         if run_economics and "c_P" in summary:
             print(f"  c_P = {summary['c_P']:.2f} EUR/GJ   "
                   f"Z_sum = {summary['Z_sum']:.2f} EUR/h   "
@@ -249,7 +245,7 @@ def list_designs() -> None:
         sys.exit(1)
     df = pd.read_csv(ECON_BASE_CSV).sort_values(by=["c_P [EUR/GJ]"])
     cols = ["pair", "ls", "T_src", "COP", "eta_Lorenz",
-            "c_P [EUR/GJ]", "PEC [EUR/kW]"]
+            "c_P [EUR/GJ]", "TCI [EUR/kW]"]
     available = [c for c in cols if c in df.columns]
     print(f"\nAll OK designs at LS ∈ {{0.30, 0.40, 0.50}} — "
           f"{len(df)} total, sorted by c_P:\n")
@@ -274,7 +270,7 @@ def run_pipeline_for_T(args, T_steam: float) -> None:
             print(f"! {ENRICHED_CSV} missing — run without --only-plots first.")
             return
         if os.path.exists(ECON_BASE_CSV):
-            _run_stage("Stage 5: Economics plots", stage_economics_plots,
+            _run_stage("Stage 5: Plots", stage_economics_plots,
                        False, "", T_steam=T_steam)
         else:
             print("\n-- Economics plots skipped (no cached economics CSV)")
@@ -282,34 +278,32 @@ def run_pipeline_for_T(args, T_steam: float) -> None:
 
     # Stage 1: TESPy 150-case screen
     skip_screen = args.skip_screen and os.path.exists(SCREEN_CSV)
-    _run_stage("Stage 1: Feasibility screen (150 TESPy cases, ~5 min)",
+    _run_stage("Stage 1: Feasibility screen (150 TESPy cases)",
                stage_screen,
                skip_screen, "cached CSV present", T_steam=T_steam)
 
     # Stage 2: enrich the screen (saturation T_evap/T_cond + sorted CSVs)
-    _run_stage("Stage 2: Enrich Ommen screen (instant)",
+    _run_stage("Stage 2: Enrich Ommen screen",
                stage_enrich, False, "", T_steam=T_steam)
 
     # Stage 3: economics
     skip_eco = args.skip_economics and os.path.exists(ECON_BASE_CSV)
     _run_stage("Stage 3: Exergoeconomic analysis "
-               "(OK designs at LS ∈ {0.30, 0.40, 0.50}, ~3 min)",
+               "(feasible designs at LS ∈ {0.30, 0.40, 0.50})",
                stage_economics,
                skip_eco, "cached economics CSV present", T_steam=T_steam)
 
-    # Stage 4: per-design export, run before the plots so the cost-breakdown,
-    # Tsatsaronis, and ranking plots can read the per-design
-    # exergoeco_components.csv files; otherwise those plots get skipped.
+    # Stage 4: per-design export, run before the plots so the component
+    # breakdowns can read the per-design exergoeco_components.csv files.
     skip_export = args.skip_export or args.no_export
     _run_stage("Stage 4: Per-design exports — connections / components / "
-               "qt / log(p)-h (~5 min)",
+               "qt / log(p)-h",
                stage_export,
                skip_export, "--skip-export / --no-export", T_steam=T_steam)
 
-    # Stage 5: economics plots. The C_D + Z, Z-only, Tsatsaronis, ranking, and
-    # best-design plots depend on the per-design exergoeco CSVs from the export
-    # stage; they fall back gracefully if that stage was skipped.
-    _run_stage("Stage 5: Economics plots (instant)",
+    # Stage 5: figures. The component breakdowns and the best-design plot
+    # read the per-design exergoeco CSVs of the export stage.
+    _run_stage("Stage 5: Plots",
                stage_economics_plots, False, "", T_steam=T_steam)
 
 
@@ -326,8 +320,8 @@ def run_pipeline(args) -> None:
     for T in t_list:
         run_pipeline_for_T(args, T)
 
-    # Cross-T_steam comparison only when all three temperatures are now
-    # present on disk (either ran them now or they were already cached).
+    # Cross-T_steam comparison once the economics of all three temperatures
+    # are on disk (computed now or cached).
     if all(os.path.exists(_paths_for(T)["ECON_BASE_CSV"]) for T in T_STEAMS_TO_RUN):
         _banner("Cross-T_steam comparison")
         _run_stage("Stage 6: Cross-T_steam comparison plots", stage_compare)
@@ -343,14 +337,14 @@ def run_pipeline(args) -> None:
 def main():
     from config import m_steam_label as _msl
     parser = argparse.ArgumentParser(
-        description="HTHP case-study pipeline orchestrator "
+        description="HTHP case-study pipeline "
                     f"(steam ∈ {{100, 110, 120}} °C, native scale {_msl()}).",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""\
 Examples
 --------
-  python main.py                                     all 3 temperatures (~24 min)
-  python main.py --t-steam 110                       only the 110 °C case (~8 min)
+  python main.py                                     all 3 temperatures (~5 min)
+  python main.py --t-steam 110                       only the 110 °C case (~2 min)
   python main.py --t-steam all --skip-screen         all 3, reuse cached screens
   python main.py --skip-economics                    reuse cached economics
   python main.py --skip-export                       skip per-design dumps

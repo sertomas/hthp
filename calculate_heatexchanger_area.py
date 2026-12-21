@@ -12,7 +12,8 @@ two-phase and two-phase / gas in both directions) are not reported by
 Ommen and are engineering assumptions for the cascaded topology, where
 the IHX has two-phase fluid on both sides.
 
-Section heat duties and LMTDs come from TESPy's ``hex.calc_sections()``.
+Section heat duties and LMTDs are the section data of the solved TESPy heat
+exchanger (``Q_sections``, ``Q_per_section``, ``lmtd_per_section``).
 
 References
 ----------
@@ -21,9 +22,7 @@ domains of industrial heat pumps: Part 1 - Single stage vapour
 compression heat pumps. Int. J. Refrigeration 2015, 55, 168-182.
 """
 
-import numpy as np
-
-from tespy.tools.fluid_properties import phase_mix_ph, h_mix_pQ
+from tespy.tools.fluid_properties import h_mix_pQ
 
 
 # Overall heat-transfer coefficients U [W/(m^2 K)] by phase pair.
@@ -36,7 +35,7 @@ from tespy.tools.fluid_properties import phase_mix_ph, h_mix_pQ
 #   (1,0) condenser two-phase zone  U_cond = 3696
 #   (2,0) condenser desuperheat     U_sh,c =  466
 # The other four entries (1,1), (1,2), (2,1), (2,2) are not given by
-# Ommen and are engineering assumptions not reported in Ommen.
+# Ommen and are engineering assumptions.
 U_VALUES = {
     (0, 0): 1494,
     (0, 1): 1483,
@@ -83,12 +82,15 @@ def _phase_of(h, h_L, h_V):
 def get_hex_area(hex_component):
     """Heat-exchanger area [m^2] using the phase-pair U lookup.
 
-    Uses TESPy's ``calc_sections()`` to obtain heat duty and LMTD per
+    Uses TESPy's section data to obtain heat duty and LMTD per
     section (breakpoints inserted at every saturation crossing on either
     side), classifies the phase pair on each section, and integrates
     ``area += Q_i / (LMTD_i * U_phase_pair_i)``.
     """
-    Q_sections, _, _, Q_per_section, td_log_per_section = hex_component.calc_sections()
+    # Section data of the solved heat exchanger (SI units)
+    Q_sections = hex_component.Q_sections.val_SI
+    Q_per_section = hex_component.Q_per_section.val_SI
+    td_log_per_section = hex_component.lmtd_per_section.val_SI
 
     hot_in = hex_component.inl[0]
     hot_out = hex_component.outl[0]
@@ -99,7 +101,7 @@ def get_hex_area(hex_component):
     h_steps_hot = hot_out.h.val_SI + Q_sections / hot_in.m.val_SI
     h_steps_cold = cold_in.h.val_SI + Q_sections / cold_in.m.val_SI
 
-    # calc_sections() inserts a breakpoint at every saturation crossing on
+    # TESPy inserts a section breakpoint at every saturation crossing on
     # either side, so each section is single-phase on each side. Classify
     # each section by its midpoint enthalpy against that side's saturation
     # enthalpies — deterministic and free of boundary/CoolProp ambiguity.

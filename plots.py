@@ -1,14 +1,32 @@
-"""Plotting module for the case-study economics and cross-T_steam results.
+"""Figures of the case study.
 
-Entry points: ``economics_main`` (per-T_steam economics figure set) and
-``compare_main`` (cross-T_steam comparison). The per-design and (T_src, T_steam)
-heatmaps run via the CLI (``python plots.py cdz`` and ``python plots.py cP_tsrc``).
+Entry points, called by ``main.py``:
+
+* ``economics_main(T_steam)`` — economics figures of one steam temperature.
+* ``run_all([T_steam])`` — per-design heatmaps and feasibility map.
+* ``compare_main()`` and ``cP_tsrc_main()`` — figures across the three steam
+  temperatures.
+
+The per-design heatmaps and the (T_src, T_steam) map can also be redrawn from
+cached results: ``python plots.py cdz [T ...]`` and ``python plots.py cP_tsrc``.
 Shared helpers live in common.py.
 """
 from __future__ import annotations
+
+import json
+import logging
+import os
+import sys
+import warnings
+
+import matplotlib.patches as mpatches
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from matplotlib.colors import ListedColormap
+
 from common import (
     COL_DOUBLE_IN,
-    COL_SINGLE_IN,
     GROUP_COLORS,
     GROUP_COLORS_SPLIT_MOT,
     GROUP_LABELS,
@@ -16,48 +34,31 @@ from common import (
     GROUP_MEMBERS_SPLIT_MOT,
     GROUP_ORDER,
     GROUP_ORDER_SPLIT_MOT,
-    GROUP_STYLE,
-    STATUS_COLORS,
-    STATUS_ORDER,
-    classify_status,
     fs,
-    nosolve_short,
-    reason_short,
     save_titled_and_paper,
-    slice_grid,
 )
+from config import (
+    BASE_CO2_PRICE, BASE_E1_C, BASE_FULL_LOAD_HOURS, BASE_GAS_C, GAS_PRICE_HS,
+    R_N_EL, T_SOURCE_IN_RANGE, T_STEAM_CASE_DEFAULT, T_STEAMS_TO_RUN,
+    case_data_dir, case_gas_heater_dir, case_plots_dir, case_results_dir,
+    t_steam_compare_dir,
+)
+from economics import F_INSTALL, _celf
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+except Exception:
+    pass
+logging.disable(logging.CRITICAL)
+warnings.filterwarnings("ignore")
 
 
 # ===================== per-T_steam economics figures =====================
-# Visualise the exergoeconomic results for one case-study T_steam
-# (LS in {0.30, 0.40, 0.50}). ``economics_main`` is invoked once per
-# T_steam in T_STEAMS_TO_RUN; paths are repointed at runtime via
-# ``_set_paths_economics``. Reads the economics CSVs and gas_heater.json
-# under results/case_steam_<int(T_steam)>/ and writes the economics figures
-# back to the same case folder.
-
-
-import os
-import sys
-
-import matplotlib.pyplot as plt
-import matplotlib.patches as mpatches
-import numpy as np
-import pandas as pd
-
-from config import (
-    BASE_CO2_PRICE, BASE_E1_C, BASE_FULL_LOAD_HOURS, BASE_GAS_C,
-    PRICE_SENS_FRAC_RANGE, T_SOURCE_IN_RANGE, T_STEAM_CASE_DEFAULT,
-    m_steam_label,
-)
-from economics import F_INSTALL
-
-
-def _op_string():
-    """Operating-assumption tag used in every economics plot title."""
-    return (f"FLH = {BASE_FULL_LOAD_HOURS:.0f} h/a, "
-            f"e1 = {BASE_E1_C:.0f} EUR/MWh, "
-            f"gas = {BASE_GAS_C:.0f} EUR/MWh")
+# Exergoeconomic results of one case-study T_steam (LS in {0.30, 0.40,
+# 0.50}). ``economics_main`` is invoked once per T_steam in T_STEAMS_TO_RUN;
+# paths are repointed at runtime via ``_set_paths_economics``. Reads the
+# economics CSVs and gas_heater.json under results/case_steam_<T>/ and writes
+# the figures to results/case_steam_<T>/plots/.
 
 
 # Gas reference: computed via the exergy-based gas heater model so the c_P
@@ -102,12 +103,6 @@ def _gas_reference_cP():
     return _gas_reference_cP_at(BASE_GAS_C)
 
 
-try:
-    sys.stdout.reconfigure(encoding="utf-8")
-except Exception:
-    pass
-
-
 # Module-level path globals are rewritten by ``_set_paths_economics`` at
 # the start of ``main`` for each case-study T_steam; the placeholders below
 # only matter if the helpers below are called before that override.
@@ -129,12 +124,11 @@ def _set_paths_economics(T_steam):
     """
     global DATA_DIR, PLOTS_DIR, BASE_CSV, BREAKDOWN_CSV, SENS_CSV, SENS_FLH_CSV
     global DESIGNS_DIR, _T_STEAM_CURRENT, _gas_reference_cache
-    from config import case_results_dir, case_data_dir, case_plots_dir
     case_dir = case_results_dir(T_steam)
     DATA_DIR = case_data_dir(T_steam)
     PLOTS_DIR = case_plots_dir(T_steam)
     BASE_CSV = os.path.join(DATA_DIR, "economics_base.csv")
-    BREAKDOWN_CSV = os.path.join(DATA_DIR, "economics_pec_breakdown.csv")
+    BREAKDOWN_CSV = os.path.join(DATA_DIR, "economics_tci_breakdown.csv")
     SENS_CSV = os.path.join(DATA_DIR, "economics_sensitivity_e1.csv")
     SENS_FLH_CSV = os.path.join(DATA_DIR, "economics_sensitivity_FLH.csv")
     DESIGNS_DIR = os.path.join(case_dir, "designs")
@@ -148,10 +142,10 @@ def _set_paths_economics(T_steam):
 # Colours / labels / member list come from ``common.GROUP_STYLE``.
 COMP_GROUPS = dict(GROUP_MEMBERS)
 
-# Supplier "per unit, no integration" cost band for 0.5-3 MWth, 110-150 °C
-# (Annex 58 reference range).
-ANNEX58_BAND_LOW = 400.0   # EUR/kW
-ANNEX58_BAND_HIGH = 700.0  # EUR/kW
+# Specific costs of commercial cascade HTHPs reported by suppliers
+# (IEA HPT Project 68, report HPT-PR68-2, Zühlsdorf et al. 2025).
+SUPPLIER_COST_LOW = 300.0    # EUR/kW
+SUPPLIER_COST_HIGH = 1000.0  # EUR/kW
 
 
 def _load():
@@ -160,13 +154,6 @@ def _load():
     sens = pd.read_csv(SENS_CSV)
     sens_flh = (pd.read_csv(SENS_FLH_CSV)
                 if os.path.exists(SENS_FLH_CSV) else None)
-
-    # Add components-only PEC (purchase equipment cost, no installation)
-    # for fair comparison to the Annex 58 supplier EUR/kW which excludes
-    # integration.
-    base["PEC_components_only [EUR/kW]"] = (
-        base["PEC [EUR/kW]"] / F_INSTALL
-    ).round(1)
     return base, bk, sens, sens_flh
 
 
@@ -450,88 +437,7 @@ def plot_exergy_balance_breakdown(base):
     )
 
 
-# ── Exergoeconomic-specific insight plots ─────────────────────────────────
-# These two plots show what an exergoeconomic analysis tells you that a pure
-# CAPEX/OPEX analysis cannot:
-#   1. Tsatsaronis improvement-priority quadrant (f-factor vs C_D + Z): tells
-#      whether each component should be improved by buying-cheaper (high f)
-#      or by improving-efficiency (low f).
-#   2. Economic-only vs exergoeconomic ranking: shows components whose
-#      economic importance is hidden in CAPEX-only analyses but visible once
-#      C_D (cost of irreversibility) is included.
-
-def _read_exergoeco_components(pair, ls, T_src):
-    """Read per-component exergoeco CSV for a single design (drop TOT row)."""
-    pair_dir = pair.replace("/", "_")
-    ls_pct = int(round(ls * 100))
-    path = os.path.join(
-        DESIGNS_DIR, pair_dir, f"LS{ls_pct}_Tsrc{int(T_src)}",
-        "exergoeco_components.csv",
-    )
-    if not os.path.exists(path):
-        return None
-    df = pd.read_csv(path)
-    df = df[df["Component"] != "TOT"].copy()
-    return df
-
-
-def _component_group(name):
-    """Map component name to its plotting group + color."""
-    for g, members in COMP_GROUPS.items():
-        if name in members:
-            return g, GROUP_COLORS[g]
-    return "OTHER", "#888888"
-
-
-# Component grouping for the Tsatsaronis quadrant and rank-flip plots:
-# COMP+MOT of each cycle are bundled, every other component (VAL1, VAL2,
-# SRC_HX, IHX, SNK_HX) is shown individually. Pulled from the central
-# common.GROUP_STYLE so the visual language is consistent with the
-# other breakdown plots.
-INSIGHT_AGGREGATION = {
-    g: (GROUP_MEMBERS[g], GROUP_COLORS[g]) for g in GROUP_ORDER
-}
-
-
-def _aggregate_for_insight(comps):
-    """Sum Z, C_D, E_D over the drive-package aggregations and re-derive f.
-
-    f-factor and ranking metrics are invariant under bundling only when the
-    aggregation matches the cost-row granularity Ommen actually published.
-    """
-    rows = []
-    for label, (members, color) in INSIGHT_AGGREGATION.items():
-        sub = comps[comps["Component"].isin(members)]
-        if sub.empty:
-            continue
-        Z   = float(sub["Z [EUR/h]"].sum())
-        CD  = float(sub["C_D [EUR/h]"].sum())
-        ED  = float(sub["E_D [kW]"].sum())
-        f   = (Z / (Z + CD) * 100.0) if (Z + CD) > 0 else 0.0
-        rows.append({
-            "Component":   label,
-            "members":     "+".join(members),
-            "Z [EUR/h]":   Z,
-            "C_D [EUR/h]": CD,
-            "E_D [kW]":    ED,
-            "f [%]":       f,
-            "color":       color,
-        })
-    return pd.DataFrame(rows)
-
-
 # ── ±50 % electricity / gas 2-D price sensitivity ─────────────────────────
-
-def _hthp_cP_at_FLH(sens_flh, pair, ls, T_src, e1_axis, full_load_hours):
-    """Linear-fit HTHP c_P(e1) at a given FLH from the FLH sensitivity sweep.
-
-    The FLH sweep was run at base electricity, so we recover the e1 slope
-    from the e1 sweep (slope is FLH-independent for a HTHP because the
-    fuel-cost term scales with e1 only). The intercept is set so that
-    c_P(BASE_E1, FLH) matches the FLH-sweep value.
-    """
-    return None  # placeholder — implemented inline in the caller
-
 
 def plot_price_sensitivity_2d(base, sens, sens_flh=None,
                                 full_load_hours=None,
@@ -549,8 +455,8 @@ def plot_price_sensitivity_2d(base, sens, sens_flh=None,
         not the base FLH; ignored otherwise.
     full_load_hours : float or None
         If None, plot at ``BASE_FULL_LOAD_HOURS`` and write the canonical
-        file ``price_sensitivity_2d.png``. Otherwise plot at this FLH and
-        write ``price_sensitivity_2d_FLH<NNNN>.png``.
+        file ``price_sensitivity_2d.pdf``. Otherwise plot at this FLH and
+        write ``price_sensitivity_2d_FLH<NNNN>.pdf``.
     fname : str or None
         Override output filename.
 
@@ -561,7 +467,7 @@ def plot_price_sensitivity_2d(base, sens, sens_flh=None,
     design across FLH variants so the panels stay comparable).
     Axes (computed from BASE_E1_C and BASE_GAS_C in config.py):
     e1 ∈ [0.5·BASE_E1_C, 1.5·BASE_E1_C] EUR/MWh; gas ∈ [0.5·BASE_GAS_C,
-    3.0·BASE_GAS_C] EUR/MWh.
+    3.0·BASE_GAS_C] EUR/MWh, shown per MWh of higher heating value.
 
     HTHP c_P is affine in e1 (slope = 1/ε, FLH-independent); the FLH only
     shifts the capital-recovery intercept. Gas c_P is linear in c_gas
@@ -630,7 +536,10 @@ def plot_price_sensitivity_2d(base, sens, sens_flh=None,
                               squeeze=False)
     axes_flat = axes.flatten()
 
-    X, Y = np.meshgrid(e1_axis, gas_axis)
+    # Gas prices are shown per MWh of higher heating value (HHV); the model
+    # uses prices per MWh of lower heating value.
+    to_hhv = GAS_PRICE_HS / BASE_GAS_C
+    X, Y = np.meshgrid(e1_axis, gas_axis * to_hhv)
     gas_field = np.tile(gas_cP_1d[:, None], (1, len(e1_axis)))
 
     cf = None
@@ -650,16 +559,16 @@ def plot_price_sensitivity_2d(base, sens, sens_flh=None,
         except ValueError:
             pass
 
-        ax.plot(BASE_E1_C, BASE_GAS_C, marker="o", color="red", markersize=10,
+        ax.plot(BASE_E1_C, GAS_PRICE_HS, marker="o", color="red", markersize=10,
                 markeredgecolor="white", zorder=5)
-        ax.axhline(BASE_GAS_C, color="gray", linewidth=0.5, alpha=0.4)
+        ax.axhline(GAS_PRICE_HS, color="gray", linewidth=0.5, alpha=0.4)
         ax.axvline(BASE_E1_C, color="gray", linewidth=0.5, alpha=0.4)
 
         ax.set_xlabel(r"$c_\mathrm{el,0}$  [EUR/MWh]")
-        ax.set_ylabel(r"$c_\mathrm{gas,0}$  [EUR/MWh]")
-        # Cap the gas-price axis at 100 EUR/MWh (the field extends to
-        # 3·BASE_GAS_C ≈ 141 but the upper range is not of interest).
-        ax.set_ylim(gas_axis.min(), 100.0)
+        ax.set_ylabel(r"$c_\mathrm{gas,0}$ (HHV)  [EUR/MWh]")
+        # Cap the gas-price axis at 90 EUR/MWh (HHV); the field extends to
+        # 3·BASE_GAS_C, but the upper range is not of interest.
+        ax.set_ylim(gas_axis.min() * to_hhv, 90.0)
         # Pair name on line 1, operating point on line 2 — at fs(9) the
         # subscripts clear the 6 pt Elsevier floor and the second line
         # still fits the ~2 in panel width without overlap.
@@ -684,7 +593,7 @@ def plot_price_sensitivity_2d(base, sens, sens_flh=None,
         plt.Line2D([0], [0], marker="o", color="w", markerfacecolor="red",
                    markeredgecolor="white", markersize=10,
                    label=rf"Base prices  ($c_\mathrm{{el,0}}={BASE_E1_C:.0f}$ "
-                         rf"EUR/MWh, $c_\mathrm{{gas,0}}={BASE_GAS_C:.0f}$ EUR/MWh)"),
+                         rf"EUR/MWh, $c_\mathrm{{gas,0}}={GAS_PRICE_HS:.1f}$ EUR/MWh HHV)"),
     ]
     fig.legend(handles=legend_handles, loc="lower center", ncol=2,
                fontsize=fs(10), frameon=False, bbox_to_anchor=(0.5, 0.0))
@@ -885,7 +794,8 @@ def plot_FLH_gas_bestpairs(base, sens_flh,
     fig, axes = plt.subplots(nrows, ncols, figsize=(COL_DOUBLE_IN, 3.4 * nrows),
                               squeeze=False)
     axes_flat = axes.flatten()
-    X, Y = np.meshgrid(gas_axis, flh_axis)
+    to_hhv = GAS_PRICE_HS / BASE_GAS_C   # gas prices shown on the HHV basis
+    X, Y = np.meshgrid(gas_axis * to_hhv, flh_axis)
     gas_field = np.tile(gas_cP_1d[None, :], (len(flh_axis), 1))
 
     cf = None
@@ -904,12 +814,12 @@ def plot_FLH_gas_bestpairs(base, sens_flh,
         except ValueError:
             pass
 
-        ax.plot(BASE_GAS_C, BASE_FULL_LOAD_HOURS, marker="o", color="red",
+        ax.plot(GAS_PRICE_HS, BASE_FULL_LOAD_HOURS, marker="o", color="red",
                 markersize=10, markeredgecolor="white", zorder=5)
         ax.axhline(BASE_FULL_LOAD_HOURS, color="gray", linewidth=0.5, alpha=0.4)
-        ax.axvline(BASE_GAS_C, color="gray", linewidth=0.5, alpha=0.4)
+        ax.axvline(GAS_PRICE_HS, color="gray", linewidth=0.5, alpha=0.4)
 
-        ax.set_xlabel(r"$c_\mathrm{gas,0}$  [EUR/MWh]")
+        ax.set_xlabel(r"$c_\mathrm{gas,0}$ (HHV)  [EUR/MWh]")
         ax.set_ylabel(r"$\tau$  [h/a]")
         ax.set_title(
             f"{pair}\n"
@@ -931,7 +841,7 @@ def plot_FLH_gas_bestpairs(base, sens_flh,
                    label=r"Break-even  ($c_P^{\,\mathrm{HTHP}} = c_P^{\,\mathrm{gas}}$)"),
         plt.Line2D([0], [0], marker="o", color="w", markerfacecolor="red",
                    markeredgecolor="white", markersize=10,
-                   label=rf"Base  ($c_\mathrm{{gas,0}}={BASE_GAS_C:.0f}$ EUR/MWh, "
+                   label=rf"Base  ($c_\mathrm{{gas,0}}={GAS_PRICE_HS:.1f}$ EUR/MWh HHV, "
                          rf"$\tau={BASE_FULL_LOAD_HOURS:.0f}$ h/a)"),
     ]
     fig.legend(handles=legend_handles, loc="lower center", ncol=2,
@@ -955,7 +865,7 @@ def plot_best_designs_per_T_src(base, cdz):
     Four-panel dashboard arranged as 2×2:
       top-left     (1) COP         — bar per T_src
       top-right    (2) ε [%]       — bar per T_src
-      bottom-left  (3) TCI/kW      — bar per T_src (Annex 58 band overlaid)
+      bottom-left  (3) TCI/kW      — bar per T_src (supplier costs overlaid)
       bottom-right (4) C_D + Z     — stacked bar per T_src, components
                                       COMP1+MOT1, SRC_HX, VAL1, IHX,
                                       COMP2+MOT2, SNK_HX, VAL2
@@ -1016,14 +926,14 @@ def plot_best_designs_per_T_src(base, cdz):
     ax.grid(axis="y", alpha=0.3)
     ax.set_ylim(0, max(eps) * 1.20)
 
-    # Panel 3: TCI / kW with Annex 58 band
+    # Panel 3: TCI / kW with the supplier cost range
     ax = axes[2]
-    tci = best["PEC [EUR/kW]"].values
+    tci = best["TCI [EUR/kW]"].values
     ax.bar(x, tci, color=bar_colors, edgecolor="black", linewidth=0.4)
-    ax.axhspan(ANNEX58_BAND_LOW, ANNEX58_BAND_HIGH,
+    ax.axhspan(SUPPLIER_COST_LOW, SUPPLIER_COST_HIGH,
                color="#2e7d32", alpha=0.15, zorder=0,
-               label=f"Annex 58 band (no integration, "
-                     f"{ANNEX58_BAND_LOW:.0f}-{ANNEX58_BAND_HIGH:.0f} EUR/kW)")
+               label=f"Supplier costs "
+                     f"({SUPPLIER_COST_LOW:.0f}-{SUPPLIER_COST_HIGH:.0f} EUR/kW)")
     for k, v in enumerate(tci):
         ax.text(k, v + 12, f"{v:.0f}", ha="center", va="bottom",
                 fontsize=fs(9), fontweight="bold")
@@ -1085,7 +995,6 @@ def plot_best_designs_per_T_src(base, cdz):
 #                               per (pair, T_src) cell.
 
 _LS_PALETTE = {0.30: "#1f77b4", 0.40: "#2ca02c", 0.50: "#d62728"}
-_LS_MARKER  = {0.30: "o",        0.40: "s",        0.50: "^"}
 
 
 def _criterion_lookup(base, z_only):
@@ -1134,8 +1043,6 @@ def plot_LS_choice_agreement(base, z_only):
     x-axis = T_src; cell colour = LS picked by that criterion (blue 30, green
     40, red 50). Where all three rows of a column share a colour, the
     criteria agree; differing colours flag the disagreement at a glance."""
-    from matplotlib.colors import ListedColormap
-
     merged = _criterion_lookup(base, z_only)
     bdf = _best_ls_per_cell(merged)
     pairs = sorted(bdf["pair"].unique())
@@ -1260,9 +1167,8 @@ def economics_main(T_steam=None):
 
     print(f"\nGas reference at base prices: c_P_gas = "
           f"{_gas_reference_cP():.1f} EUR/GJ_ex  "
-          f"(at {BASE_GAS_C:.0f} EUR/MWh gas, η_boiler=0.90, exergy basis)")
+          f"(at {GAS_PRICE_HS:.1f} EUR/MWh gas (HHV), η_boiler=0.90, exergy basis)")
     print(f"Figures written to {PLOTS_DIR}/")
-
 
 
 
@@ -1273,32 +1179,6 @@ def economics_main(T_steam=None):
 #                             (one panel per T_steam, bars per fluid pair).
 #   sensitivity_FLH_cel     : 2-D c_P map over (FLH, c_el) for the reference
 #                             design, with the gas-heater break-even contour.
-
-
-import json
-import logging
-import os
-import sys
-import warnings
-
-import matplotlib.patches as mpatches
-import matplotlib.pyplot as plt
-import numpy as np
-import pandas as pd
-
-from config import (
-    BASE_E1_C, BASE_FULL_LOAD_HOURS, BASE_GAS_C,
-    case_data_dir, case_gas_heater_dir, case_results_dir,
-    t_steam_compare_dir, T_STEAMS_TO_RUN,
-)
-
-
-try:
-    sys.stdout.reconfigure(encoding="utf-8")
-except Exception:
-    pass
-logging.disable(logging.CRITICAL)
-warnings.filterwarnings("ignore")
 
 
 def _load_economics_for(T_steam: float):
@@ -1325,20 +1205,11 @@ def _load_economics_for(T_steam: float):
     return df, gas_cP
 
 
-def _best_per_pair(df: pd.DataFrame) -> pd.DataFrame:
-    """Per-pair lowest c_P design (one row per fluid pair)."""
-    return df.loc[df.groupby("pair")["c_P [EUR/GJ]"].idxmin()] \
-             .sort_values("pair") \
-             .reset_index(drop=True)
-
-
 # ── Fleet exergy destruction at base case (T_src=50, LS=0.30) ─────────────
 
-# Per-component breakdown. Colours and labels come from the central
-# palette in common.GROUP_STYLE so every component plot across the
-# project (this one + the cost / Z breakdowns in plot_case_steam_economics)
-# shares the same visual language: COMP+MOT bundled per cycle, every other
-# component (VAL1, VAL2, SRC_HX, IHX, SNK_HX) shown individually.
+# Colours and labels come from common.GROUP_STYLE, as in the per-T_steam
+# breakdown plots: COMP+MOT bundled per cycle, every other component
+# (VAL1, VAL2, SRC_HX, IHX, SNK_HX) shown individually.
 
 # Pair plotting order (cycle-1 fluid first); kept consistent across panels
 _PAIR_ORDER = ["R717/R600", "R717/R600a",
@@ -1539,7 +1410,8 @@ def plot_sensitivity_FLH_cel(out_dir: str,
     flh_axis = np.linspace(flh_data.min() - 250.0,
                             flh_data.max() + 500.0, 60)
     cP_at_base_e1 = a_flh + b_flh / flh_axis
-    e1_axis = np.linspace(BASE_E1_C * 0.5, BASE_E1_C * 1.5, 41)
+    # Up to 1.75 x base so that the break-even contour stays inside the plot.
+    e1_axis = np.linspace(BASE_E1_C * 0.5, BASE_E1_C * 1.75, 46)
 
     # cP[i,j] = cP_at_base_e1[i] + slope * (e1_axis[j] - BASE_E1_C)
     cP = (cP_at_base_e1[:, None]
@@ -1582,9 +1454,9 @@ def plot_sensitivity_FLH_cel(out_dir: str,
     ax.set_xlim(e1_axis.min(), e1_axis.max())
     ax.set_ylim(flh_axis.min(), flh_axis.max())
 
-    cbar = fig.colorbar(cf, ax=ax,
-                         label=r"$c_P^{\,\mathrm{HTHP}}$  [EUR/GJ$_{ex}$]",
-                         pad=0.02, fraction=0.045)
+    fig.colorbar(cf, ax=ax,
+                 label=r"$c_P^{\,\mathrm{HTHP}}$  [EUR/GJ$_{ex}$]",
+                 pad=0.02, fraction=0.045)
 
     handles = [
         plt.Line2D([0], [0], marker="o", color="w", markerfacecolor="red",
@@ -1639,12 +1511,11 @@ def compare_main():
               f"gas+CO₂ ref = {gas_str} EUR/GJ_ex")
 
     print()
-    print("Plotting exergy_destruction_base.png ...")
+    print("Plotting exergy_destruction_base ...")
     plot_fleet_exergy_destruction_base(out_dir)
-    print("Plotting sensitivity_FLH_cel.png ...")
+    print("Plotting sensitivity_FLH_cel ...")
     plot_sensitivity_FLH_cel(out_dir, ref_pair="R717/R600")
     print(f"\nFigures written to {out_dir}/")
-
 
 
 
@@ -1653,29 +1524,6 @@ def compare_main():
 # lowest c_P is selected from economics_base.csv. The result is a 2x3 grid
 # (one panel per fluid pair, shared colour scale, T_src,in on x and T_steam
 # on y) written to results/case_steam_compare/cP_heatmap_Tsrc_Tsteam.pdf.
-# Reached via ``python plots.py cP_tsrc``.
-
-
-import os
-import sys
-import warnings
-import logging
-
-import matplotlib.pyplot as plt
-import numpy as np
-import pandas as pd
-
-from config import (
-    case_data_dir, t_steam_compare_dir, T_STEAMS_TO_RUN,
-)
-
-
-try:
-    sys.stdout.reconfigure(encoding="utf-8")
-except Exception:
-    pass
-logging.disable(logging.CRITICAL)
-warnings.filterwarnings("ignore")
 
 
 # Same alphabetical order as ``_discover_pairs`` (sorted on-disk folder
@@ -1810,47 +1658,13 @@ def cP_tsrc_main():
 
 
 
-
-# ===================== per-design Z+C_D sensitivity and heatmaps =====================
+# ===================== per-design heatmaps =====================
 # Per-design metric heatmaps and the feasibility map, written into the case
-# plots folder. Reached via ``python plots.py cdz [T ...]``.
+# plots folder.
 
-
-import os
-import sys
-
-import matplotlib.pyplot as plt
-import matplotlib.patches as mpatches
-import numpy as np
-import pandas as pd
-
-from matplotlib.colors import ListedColormap
-
-from config import (
-    BASE_E1_C, BASE_FULL_LOAD_HOURS, BASE_GAS_C, R_N_EL, T_STEAMS_TO_RUN,
-    case_data_dir, case_plots_dir, case_results_dir, m_steam_label,
-)
-from economics import F_INSTALL, _celf
-
-# Levelized first-year electricity price [EUR/MWh]. Multiplying c_el,0 by the
-# CELF at the electricity escalation rate r_n,el yields the constant equivalent
-# annual price over the 20-year horizon; this is the value used in the LCOH
-# definition stated in the paper.
+# Levelized electricity price [EUR/MWh] of the LCOH: first-year price times
+# the CELF at the electricity escalation rate.
 C_EL_LEV = BASE_E1_C * _celf(R_N_EL)
-
-# Component grouping pulled from the central common dict. COMP+MOT of
-# each cycle are bundled into one segment; everything else (VAL1, VAL2,
-# SRC_HX, IHX, SNK_HX) is plotted individually.
-COMP_GROUPS = dict(GROUP_MEMBERS)
-
-LS_FIXED = 0.50      # 50 % — used in the T_src-sweep panel
-T_SRC_FIXED = 60.0   # °C  — used in the LS-sweep panel
-
-
-def _op_string():
-    return (f"FLH = {BASE_FULL_LOAD_HOURS:.0f} h/a, "
-            f"e1 = {BASE_E1_C:.0f} EUR/MWh, "
-            f"gas = {BASE_GAS_C:.0f} EUR/MWh")
 
 
 def _pair_dir(designs_dir, pair):
@@ -2019,8 +1833,8 @@ def _plot_metric_grid(designs_dir, plots_dir, pairs, T_steam,
 
     ``loader(pair, ls_vals, t_src_vals)`` produces a per-pair (LS × T_src)
     numpy grid. The result is written twice via ``save_titled_and_paper``:
-    ``plots/<base_name>.png`` (no suptitle, paper variant) and
-    ``plots/<base_name>_titled.png`` (with suptitle).
+    ``plots/<base_name>.pdf`` (no suptitle, paper variant) and
+    ``plots/<base_name>_titled.pdf`` (with suptitle).
 
     Defaults to ``plasma_r`` (lower-is-better, cost-style); pass
     ``cmap_name="viridis"`` for higher-is-better performance metrics
@@ -2340,16 +2154,15 @@ def _build_continuous_metrics(data_dir, designs_dir, case_dir, T_steam):
 
     return [
         ("Total PEC",  dict(
-            # CSV column "PEC [EUR/kW]" is actually TCI/kW (F_INSTALL × PEC).
-            # Divide it out to recover the component-only PEC/kW.
-            loader=base_loader("PEC [EUR/kW]",
+            # PEC = TCI / F_INSTALL
+            loader=base_loader("TCI [EUR/kW]",
                                 transform=lambda v: v / F_INSTALL),
             cbar_label=r"PEC / $\dot{Q}_\mathrm{H}$  [EUR/kW]",
             suptitle=r"Total PEC per kW heat",
             base_name="PEC_per_kW_heatmap",
             fmt="{:.0f}", cmap_name="plasma_r")),
         ("Total TCI",  dict(
-            loader=base_loader("PEC [EUR/kW]"),
+            loader=base_loader("TCI [EUR/kW]"),
             cbar_label=r"TCI / $\dot{Q}_\mathrm{H}$  [EUR/kW]",
             suptitle=r"Total TCI per kW heat",
             base_name="TCI_per_kW_heatmap",
@@ -2430,7 +2243,7 @@ def _build_continuous_metrics(data_dir, designs_dir, case_dir, T_steam):
 
 
 def run_all(T_steams=None):
-    """Run the per-design agent across every fluid pair × T_steam case."""
+    """Write the per-design heatmaps and the feasibility map per T_steam."""
     if T_steams is None:
         T_steams = T_STEAMS_TO_RUN
     for T_steam in T_steams:
@@ -2468,10 +2281,8 @@ def run_all(T_steams=None):
 
 
 
-
 # ===================== standalone CLI dispatch =====================
 if __name__ == "__main__":
-    import sys
     _arg = sys.argv[1] if len(sys.argv) > 1 else ""
     if _arg == "cdz":
         _Ts = [float(x) for x in sys.argv[2:]] or None
